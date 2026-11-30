@@ -38,7 +38,7 @@ for(const p of LOAD_PRESETS){
   if(p.study==='bridge'){
     check(`${p.id}: SI recipe gives a finite response with the stated hangers cut`,()=>{
       assert.ok(p.target>=0&&p.target<=5);assert.ok(Number.isInteger(p.strength)&&p.strength>=0&&p.strength<=6);assert.ok(p.wind>=0&&p.wind<=2);
-      const s=new SiBridgeStudy({targetLoad:p.target,wind:p.wind,cuts:p.strength});
+      const s=new SiBridgeStudy({targetLoad:p.target,wind:p.wind,cuts:p.strength,...(p.condition?{condition:p.condition}:{})});
       for(let i=0;i<1/FIXED_DT;i++)s.step();
       const snap=s.snapshot();assert.ok(snap.positions.every(Number.isFinite));
       assert.equal(snap.si.hangersFailed,p.strength);assert.ok(snap.si.hangerUtilisation<1&&snap.si.girderUtilisation<1);

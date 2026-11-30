@@ -1,5 +1,6 @@
 import { BRIDGE_HANGERS, bridgeModelKey, bridgePoint, cuts, type BridgeBaseline, type BridgeControls, type BridgeModel, type BridgePoint } from './bridge-review';
 import { createStudioClient, type StudioClient } from '../engine/studio-client';
+import { SI_BRIDGE_CONDITIONS } from './si-bridge-study';
 import type { StudioCreateOptions, StudioStepResult } from '../engine/studio-runtime';
 
 export const BRIDGE_EXPERIMENTS_KEY = 'box3d.bridge.experiments.v2';
@@ -44,8 +45,10 @@ export interface BridgeExperimentBatch {
 }
 export const experimentPlan = (id: ExperimentPlanId) => EXPERIMENT_PLANS.find(p => p.id === id)!;
 const bounded = (n: unknown, lo: number, hi: number): n is number => typeof n === 'number' && Number.isFinite(n) && n >= lo && n <= hi;
-const validControls = (s: BridgeControls) => !!s && bounded(s.target, 0, 5) && cuts(s.strength) && bounded(s.wind, 0, 2) && [.25, .5, 1, 2].includes(s.speed) && ['service', 'failure'].includes(s.program);
-const copyControls = (s: BridgeControls): BridgeControls => ({ target:s.target, strength:s.strength, wind:s.wind, program:s.program, speed:s.speed });
+const validControls = (s: BridgeControls) => !!s && bounded(s.target, 0, 5) && cuts(s.strength) && bounded(s.wind, 0, 2) && [.25, .5, 1, 2].includes(s.speed) && ['service', 'failure'].includes(s.program) &&
+  (s.condition === undefined || SI_BRIDGE_CONDITIONS.some(c => c.id === s.condition));
+/** The bridge condition travels with the fixed settings only when it is not the as-built bridge (older scans have none). */
+const copyControls = (s: BridgeControls): BridgeControls => ({ target:s.target, strength:s.strength, wind:s.wind, program:s.program, speed:s.speed, ...(s.condition && s.condition !== 'as-built' ? { condition:s.condition } : {}) });
 export const experimentValue = (value:number) => value.toFixed(4).replace(/0{1,2}$/, '');
 const validValues = (plan:ExperimentPlanId, values:readonly number[]):boolean => {
   const p=experimentPlan(plan);
@@ -199,7 +202,7 @@ export async function runBridgeExperiments(batch: BridgeExperimentBatch, model: 
   try {
     for (const c of batch.cases) {
       checkAbort(); active=c; c.status='running'; options.progress(batch);
-      const s=c.settings, setup:StudioCreateOptions={study:'bridge',backend:model.backend,controls:{targetLoad:s.target,wind:s.wind,cuts:Math.round(s.strength)}};
+      const s=c.settings, setup:StudioCreateOptions={study:'bridge',backend:model.backend,controls:{targetLoad:s.target,wind:s.wind,cuts:Math.round(s.strength),...(s.condition?{condition:s.condition}:{})}};
       if (!client) {
         client=await (options.createClient ?? createStudioClient)(setup);
         checkAbort(); batch.transport=client.mode; consume(await client.inspect(),c,true);

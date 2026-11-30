@@ -267,6 +267,8 @@ Checked in headless Chromium with software WebGPU (not on a real GPU): the bridg
 
 The model is `src/engine/si-suspension.ts`, the Studio adapter `src/studio/si-bridge-study.ts`, the tests `tests/physics/si-suspension.test.mjs` (16 tests, in the pull-request gate), and 24 checks are published in [`VALIDATION.md`](VALIDATION.md) under "Suspension footbridge".
 
+The same bridge also runs as a **large-displacement collapse model**, `src/engine/si-suspension-collapse.ts`, for deteriorated conditions in which it can fail and fall: see [Large-displacement collapse model](#large-displacement-collapse-model). This linear model stays the default and is unchanged.
+
 **What it is:** linear steel beams; axial, tension-only steel strands whose geometry is exact, so the main cables' sag and gravity stiffness are modelled; loads at nodes; a static wind. **What it is not:** no contact, no buckling, yielding or geometric stiffness of the beams, no slip of the cables over the saddles, no aerodynamics beyond a static lateral load, no stiffness of the timber boards (they are mass only). The utilisations are linear-elastic indicators against stated strengths, not a design check. The sections below are table values and hand estimates for a plausible footbridge of the Studio's look; it is not a designed or surveyed bridge and nothing is calibrated against measurements.
 
 ## The structure
@@ -393,11 +395,95 @@ All numbers are measured by `tests/physics/si-suspension.test.mjs` on the defaul
 | Newton cable backend against the proximal one (hanging chain with a tip mass) | the same backward-Euler step | 10⁻⁸ m after 60 ticks | 10⁻⁷ m |
 | Frame direct solver against conjugate gradients | the same equations | equal to 10⁻⁹ | 10⁻⁹ relative |
 
+## Large-displacement collapse model
+
+### Why the linear model cannot fall
+
+The linear model above is right for the loads it is given, and it cannot show a collapse for two separate reasons:
+
+1. **It has nothing that fails except hangers, and the hangers are far from failing.** In the film's shot (5 kN/m² on the east half, six upstream hangers cut from midspan) the largest hanger tension peaks at 43 kN against a 373 kN minimum breaking force (11.5 %); at the Studio's maximum settings it is 40.5 kN (10.9 %), and the girders reach 37 % of yield. The hangers are 1.17 m apart and about nine times stronger than their load: losing six neighbours roughly doubles the load on the next ones, not ninefold. The main cables and backstays sit at 15 to 22 % of their 2,413 kN breaking force under the densest crowd. Nothing is near its strength, so nothing breaks.
+2. **It cannot represent a fall.** Its beams are linear about the drawn shape (small rotations), nothing yields, the main cables and backstays never fail, and there is no contact with the ground or the river. Even a structure that should fall would only deflect.
+
+So a collapse needs both a cause (a member weaker than designed, or a load beyond design) and a model that can follow members rupturing and the deck falling. The older position-based Studio model "collapsed" because its connection strengths were authored, not SI.
+
+### How suspension footbridges actually fail
+
+The failures on record start at a strand, a strand's socket or anchorage, or a clamp, almost always weakened by corrosion or a construction fault, and then progress because the load of the lost member is shed suddenly onto the rest:
+
+- **Morbi, India, 30 October 2022** (pedestrian suspension bridge, 135 dead): the Special Investigation Team found that 22 of the 49 wires of the upstream main cable were corroded and had likely broken before the collapse; the other 27 broke on the day, under a crowd; the cable snapped and the deck fell into the Machchhu river. Old suspenders had also been welded to new ones during a renovation. ([The Wire](https://thewire.in/government/22-wires-on-morbi-bridge-may-have-been-broken-before-collapse-sit-report), [Scroll](https://scroll.in/latest/1044227/scroll_in), [Al Jazeera](https://www.aljazeera.com/news/2023/2/20/broken-wires-faulty-renovation-caused-india-bridge-mishap-probe))
+- **Nanfang'ao, Taiwan, 1 October 2019** (tied arch hung from 13 cables, 6 dead): the Taiwan Transportation Safety Board found that rainwater and seawater had entered the anchoring mechanisms; the stranded wires of cables 10 to 13 had corroded and broken before the accident; under a tanker truck cable 11 snapped, then cables 10, 12, 9 and 13, then the anchor heads of the rest, and the deck fell. The corroded strands had **22 to 27 % of their cross-section left**. ([Taipei Times, 26 Nov 2020](https://www.taipeitimes.com/News/taiwan/archives/2020/11/26/2003747625), [Wikipedia summary of the TTSB report](https://en.wikipedia.org/wiki/Nanfang%27ao_Bridge))
+- **Kutai Kartanegara, Indonesia, 26 November 2011** (road suspension bridge): the collapse was triggered by the failure of a cable-band clamp joining a hanger to the main cable at midspan, weakened by fatigue, initial cracks and corrosion; the deck came down within about 30 s. (Kawai, Siringoringo and Fujino, *Failure analysis of the hanger clamps of the Kutai-Kartanegara bridge from the fracture mechanics viewpoint*, Journal of JSCE 2(1), 2014, [J-STAGE](https://www.jstage.jst.go.jp/article/journalofjsce/2/1/2_1/_article/-char/en))
+- **Chu Va 6, Lai Chau, Vietnam, 24 February 2014** (58 m pedestrian suspension bridge, 8 dead): cables on one side gave way under a funeral procession; the ministry attributed it to substandard fixings installed in construction. ([Inquirer/AP](https://newsinfo.inquirer.net/580333/bridge-collapse-kills-7-in-northern-vietnam), [VietnamPlus](https://en.vietnamplus.vn/defendants-in-chu-va-6-bridge-collapse-jailed/77609.vnp))
+
+For the sudden loss of a cable, design guidance applies a dynamic amplification of 1.5 to 2.0 to the static redistribution (2.0 as the simple recommendation, which studies find conservative); robustness against a zipper-like progression rests on the strength margin of the members next to the lost one (Wolff and Starossek on cable loss; Shoghijavan and Starossek on zipper-stoppers, TU Hamburg). These were read as secondary summaries; the guidance documents themselves were not checked.
+
+### What the collapse model represents
+
+`SiSuspensionCollapse` takes the linear model's layout, sections, masses, form-found strand lengths and dead-load state, and steps the motion explicitly in the large: point masses with three translations at exact positions, about 58 substeps of 0.14 ms per Studio tick of 1/120 s (the stable step of the stiffest node), 2.5 to 3 ms per tick in Node.
+
+| Failure mode | In the model | Strength used |
+|---|---|---|
+| Hanger rupture | yes: tension-only strand, released when its tension exceeds its breaking force | 373 kN × area left |
+| Main cable segment rupture | yes, same law | 2,413 kN × area left |
+| Backstay rupture at its anchorage socket | yes, same law (corrosion at the socket is the input) | 2,413 kN × area left |
+| Hanger clamp failure | as a hanger rupture only (a weaker clamp is a hanger with less area left); no slip along the cable | |
+| Girder, column and portal yielding | plastic hinges at the nodes, M = EI / l_mean × angle, capped at M_p = f_y W_pl, plastic rotation kept | W_pl (EN 10365): HEA 340 1,850 cm³; HEB 400 3,232 / 1,104 cm³; HEB 300 1,869 / 870 cm³ |
+| Steel members tearing | axial bars elastic-plastic at f_y A, torn at 20 % plastic strain (S355 elongation after fracture, about 20 %, EN 10025-2) | f_y = 355 MPa |
+| Buckling | the hinge chains (columns, girders) buckle by themselves; single members (bracing, crossbeams, knee braces) carry at most their Euler load in compression | π² E I_min / L² |
+| Bearings | west girder ends pinned, east ends guided (free along the bridge); torn from the pier past four M24 grade 8.8 anchor bolts: 678 kN sideways, 1,017 kN uplift (EN 1993-1-8 Table 3.4 resistances, no partial factors) | |
+| Contact | every node against the ground and riverbed (`terrainHeight`) and the pier seats (0.6 m spanwards of the bearing axis); penalty contact, Coulomb friction 0.5 | |
+| River | buoyancy of the steel and of the timber deck below the surface, quadratic drag (C_d 1.2) relative to the 0.72 m/s current | |
+| Crowd | **mass** on the girders, so it falls with the deck (in reality people separate from it) | |
+
+Not modelled: member-to-member contact (falling members pass through each other and through the drawn approach decks), local and lateral-torsional buckling, girder torsion, weak-axis bending of the girders (the plan bracing carries the deck in plan), strand bending and slack-strand dynamics beyond the point masses, saddle slip, the timber's stiffness. A hinge's angle is measured about an axis through two nodes of the structure (girders: across the deck; columns: to the other column, and to the same column of the other tower); when a chord turns along that axis the angle is undefined, so the hinge fades out between 30 % and 15 % of the chord left in its plane. Otherwise the forces are the exact gradient of the hinge and bar energies (checked by finite differences to 10⁻⁹).
+
+### Validation against the linear model
+
+`tests/physics/si-suspension-collapse.test.mjs` (7 tests) and `tests/studio/bridge-collapse.test.mjs` (4 tests):
+
+| Check | Linear model | Collapse model |
+|---|---|---|
+| Mass | 44,961 kg | equal |
+| Dead load: strand tensions | statics | within 0.085 % |
+| Dead load: deck level at the hangers | 0 | within 0.16 mm |
+| Crowd 3 kN/m² on the west half: quarter-point deflection | −126.20 mm | −126.69 mm (+0.4 %) |
+| … east quarter point (rises) | +77.29 mm | +77.45 mm |
+| … strand tensions | statics | within 0.095 % of the largest |
+| Six hangers cut under 5 kN/m² on the east half (the film's case): deck drop | 199 → 209 mm | 210 mm; nothing ruptures |
+| … largest hanger | 43 kN | 41.7 kN (45.6 kN in the Studio run) |
+| Hand check: all 70 hangers cut; w L²/8 = 1,681 kN m exceeds 2 M_p = 1,314 kN m | — | hinges form and the deck falls to the riverbed; every hinge stays within M_p |
+| Checkpoint taken mid-collapse, resumed | — | bit for bit (model and Studio runtime) |
+
+Where both apply the two models agree, and the collapse model also says that the bridge as built does not fall under any of the Studio's loads (`as-built-large`). The transient peaks after a cut are a few kN higher on the collapse model: its explicit steps keep the strands' high-frequency vibration that the linear model's backward-Euler cable step damps.
+
+### The conditions that can fall
+
+Inputs are stated in `SI_BRIDGE_CONDITIONS` (`src/studio/si-bridge-study.ts`):
+
+- **Corroded backstay socket** (`corroded-backstay`; load case *Corroded backstay · dense crowd*): the upstream west backstay keeps **22 %** of its metallic area at its anchorage socket, the lowest of the 22 to 27 % measured in Nanfang'ao's corroded strands; a crowd builds at 0.5 kN/m² per second to 5 kN/m² over the **whole** deck (the EN 1991-2 upper value; Morbi and Chu Va 6 failed under crowds). Its residual breaking force, 531 kN, is just below the 534 kN that backstay carries under that crowd.
+- **Corroded hanger sockets** (`corroded-hangers`; *Corroded hangers · six cut*): every hanger keeps 22 %; six are cut under 5 kN/m² on the east half. The largest hanger reaches 41.7 kN of the 82 kN left: it stands. A zipper along these hangers would need less than about 12 % of their area left.
+- **As built on the collapse model** (`as-built-large`; *Six hangers lost · large-displacement check*): the cross-check.
+
+What the model computes for *Corroded backstay · dense crowd* (Studio adapter, 120 Hz):
+
+| Time | Event |
+|---|---|
+| 9.85 s | at a crowd of 4.93 kN/m² the upstream west backstay ruptures at 531 kN |
+| 9.94 s | the upstream west tower column yields at its base along the bridge: on its own it holds about 112 kN at its head (M_p / height); the main cable pulls about 500 kN |
+| 10.22 to 10.74 s | the girders, pulled towards the span as the upstream cable sags, tear three bearings from their piers (678 kN sideways) |
+| 10.29 s | the portal yields; the west tower, bent along the bridge and pulled downstream by the other backstay's lateral component, falls over |
+| 11.93 s | the last bearing tears (uplift) |
+| 13.68 s | the deck reaches the river |
+| 20 s | both west saddles have dropped about 8 m; both main cables hang 0.4 to 2 m above the river at their third points; the west two thirds of the deck lie on the riverbed and its east end still hangs from the east pier |
+
+98 plastic hinges, 4 bearings torn, one strand ruptured: the deck falls because the tower that held the cable falls, not by a hanger zipper. The threshold is sharp. With 27 % left (the upper Nanfang'ao value) the same crowd is carried (535 kN of 652 kN). By statics the crowd at rupture is (area left × 2,413 kN − 167 kN) / 73.4 kN per kN/m²: 4.3 kN/m² with 20 % left, 2.7 with 15 %, 1.0 with 10 %. Morbi's loss (22 of 49 wires, 55 % left) would need 15.8 kN/m², which no crowd reaches: this bridge's 50 mm locked coil strands are far stronger relative to its weight than Morbi's cables were.
+
 ## In the Studio
 
 `src/studio/si-bridge-study.ts` adapts the model to the Studio's runtime contract (fixed 120 Hz steps, the worker protocol, snapshots of the drawn particles): each snapshot's deck particles are the girder nodes, its cable particles the main cable points and saddles, and a hanger's link is marked broken when that hanger has failed. The Three.js scene reads those positions every frame (`world.ts` is unchanged apart from what reads the snapshot: the same towers, timber deck, river and ecology). The SI readings travel in `snapshot.si`.
 
 - **Controls:** crowd 0 to 5 kN/m² on the east half (the EN 1991-2 crowd for this span, 2 + 120 / (L + 30), is 3.7 kN/m²), hangers cut on the upstream cable 0 to 6 (from midspan outwards), wind 0 to 2 kN/m. The prepared load cases are in these units.
+- **Bridge condition:** carried by the load case (`LoadPreset.condition`, and the `condition` control of the Studio runtime): *as built* (this linear model, the default) or one of the conditions on the [collapse model](#large-displacement-collapse-model). The corroded-backstay case puts the crowd on the whole deck. Experiments keep the condition of the load case they start from. The SI readings add strands ruptured, steel members torn, bearings torn, plastic hinges, the lowest girder point and the saddle displacements. The Studio draws each tower column leaning rigidly about its base so that its head follows the computed saddle (a drawing of the head's position, not of the column's bent shape), and hides a ruptured backstay.
 - **Readouts:** deck drop in mm, hangers failed of 70, largest hanger and main cable tensions in kN; in Analyze → Inspect the crowd, wind, midspan deflection, hanger and main cable tension against breaking, girder stress in MPa against yield, tower utilisation and saddle movement, and a hanger map by span; Experiments scans the crowd, the hangers lost or the wind, in mm and kN.
 - **Footer:** "SI model · validated solvers" with a link to this document, in place of "Comparative model · not calibrated" (the other studies keep theirs).
 - **Default load case:** *Hanger loss under crowd*: 3.7 kN/m² on the east half, wind 0.3 kN/m and four hangers of the upstream cable cut at midspan (stations 16 to 19). Its four failed hangers are those cuts, not ruptures: the remaining hangers stay below 7 % of their breaking force, and the same crowd and wind with no cuts fail none (`tests/studio/bridge-review.test.mjs`). The readouts say how many failures are cuts ("of 70 · 4 cut", and "4 cut, 0 ruptured" in Inspect).
@@ -405,7 +491,7 @@ All numbers are measured by `tests/physics/si-suspension.test.mjs` on the defaul
 - **Failed hangers** are drawn hanging from their clamp on the main cable, at their unstressed length in the model (`statics.restLengths`), in orange; the model itself releases the hanger's link and keeps no geometry of the slack strand, so the drawing does not swing.
 - **Not supported:** the service vehicle (it lives in the Box3D rigid world, which the Studio's worker does not load; with it a step costs 5.3 times as much, see [Real time in the Studio](#real-time-in-the-studio)).
 
-Under a 3 kN/m² crowd on the east half the deck drops about 130 mm; cutting the three midspan hangers of one cable raises the largest hanger tension from 7 to 19.5 kN, 5 % of its breaking force. The bridge does not progress to a collapse under these loads: its hangers are close together and strong, and that is what the model says.
+Under a 3 kN/m² crowd on the east half the deck drops about 130 mm; cutting the three midspan hangers of one cable raises the largest hanger tension from 7 to 19.5 kN, 5 % of its breaking force. The bridge does not progress to a collapse under these loads: its hangers are close together and strong, and that is what the model says. A collapse needs a weakened member: see the corroded-backstay condition of the collapse model.
 
 ### Real time in the Studio
 
@@ -415,11 +501,13 @@ The earlier authored model (`FailureSimulation('bridge')`, position-based, norma
 
 ## Limits of the suspension model
 
+These are the limits of the linear model; the collapse model's are in [What the collapse model represents](#what-the-collapse-model-represents).
+
 - No contact; pedestrians are a pressure on whole panels.
 - Linear beams: no buckling of the columns, girders or bracing (the bracing is linear and carries compression), no yielding.
 - The cables are fixed to the saddles; there is no slip, no bending of strands and no clamp slip.
 - Wind is static; no vortex shedding, flutter, buffeting or pedestrian lock-in.
-- A failed hanger stops carrying load at once; the Studio draws it hanging straight down from its clamp (no slack-strand dynamics); a main cable does not fail.
+- A failed hanger stops carrying load at once; the Studio draws it hanging straight down from its clamp (no slack-strand dynamics); a main cable does not fail in this model (it does in the collapse model).
 - The timber boards are mass only; crossbeam eccentricity and bearing flexibility are left out.
 - Exact checkpoints: `SiSuspensionBridge.saveState()` / `restoreState()` hold the coupling, the frame, every cable (the Newton backend's kept factor and released links included), the loads, the failures and the outputs; a bridge resumed from one, fresh or rewound in place, steps on bit for bit (`tests/physics/si-suspension.test.mjs`). About 8.9 MB per checkpoint (the frame's interface operators are dense). Not with the service vehicle, which lives in the rigid world. The Studio's checkpoints carry them (see In the Studio).
 - Most time-stepped references are the model's own statics; the independent ones are the parabola, the hanger share, the deflection theory and the tensioned-beam frequency.

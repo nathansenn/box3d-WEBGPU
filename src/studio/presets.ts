@@ -16,6 +16,8 @@ export interface LightingPreset {
 export interface LoadPreset {
   id:string; name:string; study:StudyId; source:'Commander Academy';
   target:number; strength:number; wind:number; speed:number; description:string;
+  /** Bridge only: the bridge condition (si-bridge-study.ts SI_BRIDGE_CONDITIONS); 'as-built' when absent. */
+  condition?:string;
 }
 export const PACKS:Record<SurfacePack,{base:string;normal?:string;roughness?:string}> = {
   linen:{base:'linen-basecolor.webp',normal:'linen-normal.webp',roughness:'linen-roughness.webp'},
@@ -141,8 +143,8 @@ export const LIGHTING_PRESETS:LightingPreset[] = [
   {id:'diffuse',name:'Diffuse material check',source:'HouseBuilder',description:'Even neutral light for separating color from specular glare.',sky:'#aeb6b8',horizon:'#e1e2da',ground:'#80847e',key:'#f4f4e9',fill:'#dee4e8',intensity:1.1,ambient:1.3,environment:1,exposure:1,sun:[-7,40,5],haze:.6},
   {id:'moonlight',name:'Moonlit field',source:'StudiCraft',description:'Blue moonlight and a softly illuminated valley silhouette.',sky:'#263b5c',horizon:'#748ba7',ground:'#34464e',key:'#c2d8ff',fill:'#b1a4bd',intensity:1.7,ambient:.65,environment:.55,exposure:1.2,sun:[19,25,-11],haze:1.35},
 ];
-function recipes(study:StudyId,rows:[string,string,number,number,number,number,string][]):LoadPreset[] {
-  return rows.map(([slug,name,target,strength,wind,speed,description])=>({id:`${study}-${slug}`,study,name,target,strength,wind,speed,description,source:'Commander Academy'}));
+function recipes(study:StudyId,rows:([string,string,number,number,number,number,string]|[string,string,number,number,number,number,string,string])[]):LoadPreset[] {
+  return rows.map(([slug,name,target,strength,wind,speed,description,condition])=>({id:`${study}-${slug}`,study,name,target,strength,wind,speed,description,source:'Commander Academy',...(condition?{condition}:{})}));
 }
 export const LOAD_PRESETS:LoadPreset[] = [
   // SI cases for the canopy (src/studio/canopy-si.ts): target x 10 kPa of uniform load on plan, wind x 15 m/s, strength x the library fabric's.
@@ -183,6 +185,10 @@ export const LOAD_PRESETS:LoadPreset[] = [
     ['gust','Strong wind',.8,0,2,.5,'A lateral wind of 2 kN/m with a light crowd.'],
     ['limit','Slow hanger loss',2.5,3,.3,.25,'Three hangers cut at quarter speed to follow the redistribution.'],
     ['ultimate','Maximum crowd, two hangers lost',5,2,.6,1,'The EN 1991-2 upper crowd value, 5 kN/m², on the east half with two hangers cut.'],
+    // Deteriorated bridges on the large-displacement collapse model (src/engine/si-suspension-collapse.ts, docs/SI_BRIDGE.md).
+    ['corroded-backstay','Corroded backstay · dense crowd',5,0,0,1,'The upstream west backstay keeps 22 % of its area at its anchorage socket, as the worst corroded strands of the Nanfang\'ao bridge (2019); a crowd builds to 5 kN/m² over the whole deck. The backstay ruptures near 4.9 kN/m² and the bridge falls into the river.','corroded-backstay'],
+    ['corroded-hangers','Corroded hangers · six cut',5,6,0,1,'Every hanger keeps 22 % of its area at its socket; six are cut at midspan under 5 kN/m² on the east half. The others still carry the deck: no zipper.','corroded-hangers'],
+    ['large-check','Six hangers lost · large-displacement check',5,6,0,1,'The bridge as built on the large-displacement collapse model, 5 kN/m² on the east half and six hangers cut: it stands, as the linear model says.','as-built-large'],
   ]),
 ];
 export const CAMERA_PRESETS = [

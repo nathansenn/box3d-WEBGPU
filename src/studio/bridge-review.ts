@@ -9,7 +9,9 @@ export const BRIDGE_GROUPS = [
 ] as const;
 export const BRIDGE_HANGERS = 70;
 /** `strength` is the number of hangers cut on the upstream cable (0 to 6); target is the crowd in kN/m^2, wind in kN/m. */
-export interface BridgeControls { target:number; strength:number; wind:number; program:string; speed:number }
+export interface BridgeControls { target:number; strength:number; wind:number; program:string; speed:number;
+  /** The bridge condition (si-bridge-study.ts SI_BRIDGE_CONDITIONS); absent for the bridge as built. */
+  condition?:string }
 /** One recorded sample: crowd kN/m^2, largest deck drop and sideways movement in mm, hangers failed, largest hanger tension kN. */
 export interface BridgePoint { time:number; load:number; drop:number; lateral:number; broken:number; hanger:number }
 export interface BridgeMilestone { key:string; label:string; time:number; index:number; sampleTime?:number; detail:string }

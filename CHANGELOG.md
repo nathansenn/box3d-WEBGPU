@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — 2026-11-30 — The suspension footbridge can fall: a large-displacement collapse model
+
+- **Why it did not fall:** the SI footbridge's linear model (`src/engine/si-suspension.ts`) is right that the bridge as built stands: in the film's case the largest hanger reaches 43 kN of 373 kN, the cables 15 to 22 % of theirs. It also could not fall: linear beams, no yielding, only hangers fail, no contact.
+- **New model (`src/engine/si-suspension-collapse.ts`, `SiSuspensionCollapse`):** the same layout, sections, masses and form-found strand lengths, stepped explicitly in the large: strands that rupture at their breaking force less a stated corrosion section loss, steel bars that yield and tear, plastic hinges at M_p = f_y W_pl in the girders, columns and portals, bearings that tear from their piers at their anchor-bolt capacity, ground, riverbed and pier contact, buoyancy and drag in the river, the crowd as mass. Agrees with the linear model to 0.1 % in strand tensions and 0.4 % in deflections where both apply.
+- **Studio conditions (`SI_BRIDGE_CONDITIONS`, `LoadPreset.condition`, the `condition` control):** *as built* (the linear model, default, unchanged), *as built · large-displacement model*, *corroded backstay socket* (22 % of the area left, the lowest measured in Nanfang'ao's corroded strands; crowd on the whole deck) and *corroded hanger sockets*. New load cases *Corroded backstay · dense crowd* (the backstay ruptures at 4.93 kN/m², the west tower yields and falls, the bearings tear and the deck lands in the river 3.8 s later), *Corroded hangers · six cut* and *Six hangers lost · large-displacement check* (both stand). The towers lean with their computed saddles and a ruptured backstay is hidden. docs/SI_BRIDGE.md.
+
 ## Unreleased — 2026-11-24 — Flow, round two: sparse networks, stagnation pressure, convergence, laminar pipes
 
 - **Sparse storage (`FlowTiles`, `FlowOptions.storage`, study `resolution.storage`):** tiles of 8³ cells near the cavities of a network; boxes up to 2³¹ − 1 cells, at most 2²⁵ stored; dense and sparse give the same bits (registry rows `flow.sparse.*`; a 99 M-cell L of pipes: 1.92 M cells stored, 75 MB of box arrays against 3.9 GB dense). The dense path is bit-identical to the previous release.

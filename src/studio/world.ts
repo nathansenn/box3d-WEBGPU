@@ -117,6 +117,10 @@ export class StudioWorld {
   private deckLinkIndices=new Int32Array();
   private deckBolts?:T.InstancedMesh;
   private cableClamps?:T.InstancedMesh;
+  /** Tower steelwork that leans with its saddle (the SI models move the column tops), and the four backstay ropes. */
+  private towerParts:{mesh:T.Object3D;position:T.Vector3;quaternion:T.Quaternion;tower:number;side:number}[]=[];
+  private backstayRopes:{mesh:T.Mesh;anchor:T.Vector3;crown:T.Vector3;length:number}[]=[];
+  private readonly towerTurn=[new T.Quaternion(),new T.Quaternion(),new T.Quaternion()];private readonly towerScratch=new T.Vector3();private readonly towerPivot=new T.Vector3();
   private currentFinish=finishFor('canopy');
   private finishRevision=0;
   private cameraPreset:CameraPreset='hero';
@@ -262,7 +266,7 @@ export class StudioWorld {
     this.ownedMaterials.forEach(m=>m.dispose());this.ownedMaterials.clear();
     this.analysisMaterial?.dispose();
     this.root.clear();this.sim=sim;this.surface=undefined;this.linksMesh=undefined;this.decks=undefined;this.deckSteel=undefined;
-    this.borderMesh=undefined;this.railPosts=undefined;this.rails=undefined;this.water=undefined;this.splash=undefined;this.mist=undefined;
+    this.towerParts=[];this.backstayRopes=[];this.borderMesh=undefined;this.railPosts=undefined;this.rails=undefined;this.water=undefined;this.splash=undefined;this.mist=undefined;
     this.pineMaterial=undefined;this.grassMaterial=undefined;
     this.woodlandLeaves=[];
     this.stitches=undefined;this.panelSeams=undefined;this.plateEdges=undefined;this.pressSection=undefined;this.deckBolts=undefined;this.cableClamps=undefined;
@@ -781,6 +785,7 @@ export class StudioWorld {
         const z=sz*depth/2;
         this.box([1.2,.01,1.2],[x,3.505,z],'concrete');
         this.box([1.2,.22,1.2],[x,3.62,z],'bridgeSteel',.025);
+        const columnStart=this.root.children.length;
         this.iColumn(x,z,3.73,10.27,.42,'bridgeSteel');
         this.box([.92,.15,.9],[x,14.08,z],'bridgeSteel',.04);
         this.cyl(.25,.12,[x,14.22,z],'chrome');
@@ -788,18 +793,22 @@ export class StudioWorld {
         for(let y=4.2;y<14;y+=.65)for(const dz of [-.12,.12]){
           const bolt=this.cyl(.04,.04,[x+sx*.25,y,z+dz],'bridgeBolt');bolt.rotation.z=Math.PI/2;
         }
+        this.registerTower(this.root.children.slice(columnStart),sx,sz);
         const ax=sx*BRIDGE.anchorX,az=sz*BRIDGE.anchorZ,ground=valleySurface(ax,az),socketY=ground+1.73;
         this.box([2.5,2.6,2.1],[ax,ground-.02,az],'bridgeConcrete',.065);
         this.box([1.1,.13,.7],[ax,ground+1.34,az],'bridgeSteel',.025);
         const anchor:Vec=[ax,socketY,az],crown:Vec=[x,14,z];
-        this.rod(crown,anchor,.075,'wireRope');
+        const rope=this.rod(crown,anchor,.075,'wireRope');rope.userData.dynamic=true;
+        this.backstayRopes[(sx>0?2:0)+(sz>0?1:0)]={mesh:rope,anchor:new T.Vector3(...anchor),crown:new T.Vector3(...crown),length:new T.Vector3(...crown).distanceTo(new T.Vector3(...anchor))};
         const direction=new T.Vector3(...crown).sub(new T.Vector3(...anchor)).normalize();
         const end=new T.Vector3(...anchor).addScaledVector(direction,.85);
         this.rod(anchor,end.toArray() as Vec,.15,'bridgeSteel');
         for(const dx of [-.39,.39])for(const dz of [-.24,.24])this.bolt(ax+dx,ground+1.43,az+dz,.065);
         const saddle=new T.CatmullRomCurve3([[-.4,-.16],[-.17,.03],[0,.07],[.17,.03],[.4,-.16]].map(([dx,dy])=>new T.Vector3(x+dx,14+dy,z)));
+        const saddleStart=this.root.children.length;
         this.mesh(new T.TubeGeometry(saddle,18,.077,10,false),this.materials.wireRope,[0,0,0]);
         for(const dz of [-.16,.16])this.box([.75,.26,.065],[x,13.98,z+dz],'bridgeSteel',.02);
+        this.registerTower(this.root.children.slice(saddleStart),sx,sz);
       }
       for(let j=0;j<planks;j++){
         const index=(sx>0?planks:0)+j,px=sx*(BRIDGE.approachStart+(j+.5)*approachLength/planks);
@@ -821,7 +830,12 @@ export class StudioWorld {
       }
       for(let j=0;j<7;j++)this.box([.13,.22,depth],[sx*(BRIDGE.approachStart+j*approachLength/6),4.2,0],'bridgeSteel');
     }
+    const craftStart=this.root.children.length;
     addBridgeCraft(this.root,{...this.materials,bolt:this.materials.bridgeBolt});
+    // Tower steelwork among the craft details: what stands on the piers above the bearings.
+    for(const o of this.root.children.slice(craftStart))if(Math.abs(Math.abs(o.position.x)-span/2)<1.4&&o.position.y>3.9&&Math.abs(o.position.z)<2.75)
+      this.registerTower([o],Math.sign(o.position.x),o.position.z<-1.2?-1:o.position.z>1.2?1:0);
+    this.batchTowerParts();
     this.linksMesh=new T.InstancedMesh(this.cylinder,this.materials.wireRope,this.sim.links.length);
     this.linksMesh.castShadow=true;this.linksMesh.receiveShadow=true;this.root.add(this.linksMesh);
     // One full-width plank belongs to each independent deck station, including after collapse.
@@ -841,6 +855,58 @@ export class StudioWorld {
     this.cableClamps=new T.InstancedMesh(new T.BoxGeometry(.18,.12,.14),this.materials.bridgeBolt,cols*2);this.cableClamps.castShadow=true;
     this.root.add(this.deckBolts,this.cableClamps);
     const plankColor=new T.Color();for(let i=0;i<cols;i++){plankColor.setHSL(.12,.04,.79+seeded(i)*.16);this.decks.setColorAt(i,plankColor);}
+  }
+
+  /** Tower parts follow the column tops: side -1/1 a column (upstream/downstream), 0 the portal between them. */
+  private registerTower(objects:T.Object3D[],sx:number,sz:number):void {
+    for(const mesh of objects)this.towerParts.push({mesh,position:mesh.position.clone(),quaternion:mesh.quaternion.clone(),tower:sx>0?1:0,side:sz<0?0:sz>0?1:2});
+  }
+  /** The tower parts become one moving batch per column (and portal) and material, which the static batching leaves alone. */
+  private batchTowerParts():void {
+    this.root.updateMatrixWorld(true);
+    const groups=new Map<string,{tower:number;side:number;material:T.Material;meshes:T.Mesh[];cast:boolean;receive:boolean}>();
+    for(const part of this.towerParts){
+      const m=part.mesh;if(!(m instanceof T.Mesh)||Array.isArray(m.material))continue;
+      const key=[part.tower,part.side,m.material.uuid,m.castShadow,m.receiveShadow].join(':');
+      if(!groups.has(key))groups.set(key,{tower:part.tower,side:part.side,material:m.material,meshes:[],cast:m.castShadow,receive:m.receiveShadow});
+      groups.get(key)!.meshes.push(m);
+    }
+    this.towerParts=[];
+    for(const {tower,side,material,meshes,cast,receive} of groups.values()){
+      const parts=meshes.map(m=>(m.geometry.index?m.geometry.toNonIndexed():m.geometry.clone()).applyMatrix4(m.matrixWorld));
+      const geometry=mergeGeometries(parts);parts.forEach(g=>g.dispose());
+      if(!geometry)continue;
+      for(const m of meshes){m.removeFromParent();m.geometry.dispose();}
+      const combined=new T.Mesh(geometry,material);combined.name='Tower steelwork · '+material.name;combined.castShadow=cast;combined.receiveShadow=receive;combined.userData.dynamic=true;this.root.add(combined);
+      this.towerParts.push({mesh:combined,position:new T.Vector3(),quaternion:new T.Quaternion(),tower,side});
+    }
+  }
+  /** Leans each tower column as a rigid body about its base so that its top follows the saddle displacement of the SI
+   * model (si.saddles); the portal turns with the mean of its two columns. A drawing of the computed column tops, not a
+   * drawing of the column's bent shape. A ruptured backstay is not drawn (its strand is not followed after rupture). */
+  private updateTowers(saddles:readonly number[],backstaysBroken:number):void {
+    const half=STUDIES.bridge.span/2,base=3.73,height=14-base,up=this.towerScratch;
+    for(let t=0;t<2;t++){
+      for(let side=0;side<2;side++){
+        const d=3*(2*t+side);up.set(saddles[d],height+saddles[d+1],saddles[d+2]).normalize();
+        this.towerTurn[side].setFromUnitVectors(UP,up);
+      }
+      this.towerTurn[2].copy(this.towerTurn[0]).slerp(this.towerTurn[1],.5);
+      for(const part of this.towerParts){
+        if(part.tower!==t)continue;
+        const turn=this.towerTurn[part.side],z=part.side===2?0:(part.side?1:-1)*STUDIES.bridge.depth/2;
+        this.towerPivot.set((t?1:-1)*half,base,z);
+        part.mesh.position.copy(part.position).sub(this.towerPivot).applyQuaternion(turn).add(this.towerPivot);
+        part.mesh.quaternion.copy(turn).multiply(part.quaternion);
+      }
+    }
+    this.backstayRopes.forEach((rope,index)=>{
+      if(!rope)return;
+      const crown=this.towerScratch.set(saddles[3*index],saddles[3*index+1],saddles[3*index+2]).add(rope.crown),length=crown.distanceTo(rope.anchor);
+      rope.mesh.visible=!(backstaysBroken&(1<<index));
+      rope.mesh.position.copy(crown).add(rope.anchor).multiplyScalar(.5);
+      rope.mesh.quaternion.setFromUnitVectors(UP,crown.sub(rope.anchor).normalize());rope.mesh.scale.set(1,length/rope.length,1);
+    });
   }
 
   private instanceRod(mesh:T.InstancedMesh,index:number,a:Vec,b:Vec,r:number,visible=true):void {
@@ -917,6 +983,7 @@ export class StudioWorld {
         this.linksMesh.setColorAt(i,responseMode?colorFor(Math.max(snapshot.strains[e.a],snapshot.strains[e.b])):this.neutralLinkColor);
       }
       this.linksMesh.instanceMatrix.needsUpdate=true;if(this.linksMesh.instanceColor)this.linksMesh.instanceColor.needsUpdate=true;
+      if(snapshot.si&&this.towerParts.length)this.updateTowers(snapshot.si.saddles,snapshot.si.backstaysBroken);
       let r=0;const frames=bridgeDeckFrames(snapshot.positions,sim.config.cols,this.deckFrameStorage);
       for(let i=0;i<sim.config.cols;i++) {
         const matrix=frames[i];

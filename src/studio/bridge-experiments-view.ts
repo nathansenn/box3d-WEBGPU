@@ -1,3 +1,4 @@
+import { siBridgeCondition } from './si-bridge-study';
 import { bridgeModelKey, type BridgeBaseline, type BridgeControls, type BridgeModel } from './bridge-review';
 import { BRIDGE_EXPERIMENTS_KEY, EXPERIMENT_CASE_COUNTS, EXPERIMENT_DURATIONS, EXPERIMENT_METRICS, EXPERIMENT_PLANS, EXPERIMENT_PRESETS, experimentBaseline, experimentCaseLabel, experimentComparison, experimentCSV, experimentExport, experimentFollowUp, experimentOverview, experimentPeak, experimentPlan, experimentProbeTargets, experimentRange, experimentSample, experimentSamplesCSV, experimentSummary, experimentTransitions, experimentValue, interruptedExperiments, makeExperimentBatch, parseBridgeExperiments, runBridgeExperiments, type BridgeExperimentBatch, type BridgeExperimentCase, type ExperimentDuration, type ExperimentMetric, type ExperimentPlanId } from './bridge-experiments';
 import './bridge-experiments.css';
@@ -229,7 +230,7 @@ export class BridgeExperimentsView {
     const isolate=this.host.querySelector<HTMLButtonElement>('[data-bx-isolate]')!;isolate.hidden=this.presentation==='table';isolate.disabled=!hasSamples;isolate.setAttribute('aria-pressed',String(this.isolate));
     const meta=this.host.querySelector('.bx-result-meta')!;
     const fixed=b?experimentPlan(b.plan).axis:undefined;
-    meta.textContent=b?`${experimentPlan(b.plan).label} · ${b.duration} s · ${fixed!=='target'?`Crowd ${experimentValue(b.base.target)} kN/m² · `:''}${fixed!=='strength'?`Hangers cut ${b.base.strength}${fixed!=='wind'?' · ':''}`:''}${fixed!=='wind'?`Wind ${experimentValue(b.base.wind)} kN/m`:''}`:'NO RUNS YET';
+    meta.textContent=b?`${b.base.condition?`${siBridgeCondition(b.base.condition).name} · `:''}${experimentPlan(b.plan).label} · ${b.duration} s · ${fixed!=='target'?`Crowd ${experimentValue(b.base.target)} kN/m² · `:''}${fixed!=='strength'?`Hangers cut ${b.base.strength}${fixed!=='wind'?' · ':''}`:''}${fixed!=='wind'?`Wind ${experimentValue(b.base.wind)} kN/m`:''}`:'NO RUNS YET';
     const overview=this.host.querySelector<HTMLElement>('.bx-overview')!;overview.hidden=!b;
     if(b){const o=experimentOverview(b);overview.innerHTML=`<div><b>${o.completed}<small> / ${b.cases.length}</small></b><span>Complete</span></div><div><b>${o.recorded?`${o.ruptured}<small> / ${o.recorded}</small>`:'—'}</b><span title="Recorded cases in which a hanger failed">With hanger failure</span></div><div><b>${o.earliest?.firstRupture?.toFixed(2)??'—'}${o.earliest?'<small> s</small>':''}</b><span>${o.earliest?`Earliest · ${experimentCaseLabel(b,o.earliest)}`:'No hanger failure recorded'}</span></div>`;}
     const xmax=b?.duration??this.duration;

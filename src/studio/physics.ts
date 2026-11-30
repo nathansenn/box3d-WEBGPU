@@ -54,6 +54,18 @@ export interface SiBridgeReadout {
   saddle: number;
   /** Hanger tensions, kN: side 0 stations 1..35, then side 1. */
   hangers: number[];
+  /** Which SI model runs ('linear': the validated small-displacement model, 'large': the large-displacement collapse
+   * model) and the bridge condition (SI_BRIDGE_CONDITIONS in si-bridge-study.ts). */
+  model: string; condition: string;
+  /** Strands that ruptured (hangers, main cable and backstay segments; cuts not counted), steel members torn apart,
+   * bearings torn from their piers, plastic hinges formed. Zero on the linear model except ruptured hangers. */
+  strandsRuptured: number; steelRuptured: number; bearingsBroken: number; plasticHinges: number;
+  /** Ruptured backstays as bits: 1 west upstream, 2 west downstream, 4 east upstream, 8 east downstream. */
+  backstaysBroken: number;
+  /** Lowest point of the girders, m, and girder nodes under the river surface. */
+  lowestDeck: number; deckInWater: number;
+  /** Displacements of the four saddles from the drawing, m: west upstream, west downstream, east upstream, east downstream (x, y, z each). */
+  saddles: number[];
 }
 
 export const STUDIO_CHECKPOINT_VERSION = 1;
@@ -270,7 +282,7 @@ export class FailureSimulation {
   private contactCount=0;
   private ramBefore=3.85;
   private edgeMap = new Map<string, number>();
-  private collapseRecorded = false;
+  protected collapseRecorded = false;
   private firstYield = false;
   private readonly constructionPress: PressSettings;
   private readonly sceneIdentity: string;
