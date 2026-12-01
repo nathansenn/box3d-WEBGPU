@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — 2026-11-30 — The canopy tears along the weave instead of bursting
+
+- **Cloth tearing splits the mesh** (`src/engine/cloth.ts`): an edge opens where the yarns across it reach their strength (at a crack tip, from the nodal force that holds the tip together), one edge per node per step, a new tear only when none is growing; the nodes a cut separates are duplicated. No triangle is removed: mass and momentum are kept, tears run along the warp and the weft (as in biaxial and central-slit tests of PVC-coated fabric) and stop at cables and corner plates. `tornCount`/`tornMask` become `cutCount`, `tearLength`, `cutMask`; new `cutEdge`, `setExtraMass`. docs/CLOTH.md.
+- **Snow has mass** (`src/studio/canopy-si.ts`): the snow load rides on the fabric as q / g kg/m² and slides off triangles steeper than 60° (EN 1991-1-3 Table 5.2). Before, 21 kPa of weight without mass drove the released 1.35 kg/m² fabric at 1,600 g: the default case `canopy-tear` eroded 1,112 of 1,664 triangles in under a second with nodes at up to 150 m/s. Now the first edge opens at 21.2 kPa (3.85 s), 38 m of tear run in the next 1.8 s, 94% of them along the weave, the panel drops as one piece hung on the cables, and the fastest node moves at 14 m/s. The drawn sheet splits with the cloth (`splitSurfaceCorners`); the readout counts torn edges (of 2,438). Studio checkpoints of the SI canopy from before do not restore. docs/STUDIO_CANOPY.md.
+
 ## Unreleased — 2026-11-30 — The suspension footbridge can fall: a large-displacement collapse model
 
 - **Why it did not fall:** the SI footbridge's linear model (`src/engine/si-suspension.ts`) is right that the bridge as built stands: in the film's case the largest hanger reaches 43 kN of 373 kN, the cables 15 to 22 % of theirs. It also could not fall: linear beams, no yielding, only hangers fail, no contact.

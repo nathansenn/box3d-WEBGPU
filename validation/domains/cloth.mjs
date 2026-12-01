@@ -52,7 +52,7 @@ const FT = {
   uniaxial: 'uniaxial strip along the warp, the weft and at 45 degrees: strain = T / E_dir (orthotropic compliance)',
   arc: 'a long strip under pressure takes a circular arc: T = p R with the weft stiffness in plane strain',
   square: 'a pretensioned square membrane under a small uniform load: Fourier series of T laplacian(w) = -q; reactions equal the load',
-  tear: 'tearing: an intact strip fails at its strength times its width; a strip with a slit fails below the net-section load',
+  tear: 'tearing: an intact strip fails at its strength times its width; a strip with a slit fails below the net-section load and the tear runs straight across',
 };
 const FAB = {warp: 1225e3, weft: 1000e3, shear: 30e3, poissonRatio: 0.35};
 const fabricOf = (dir, extra = {}) => ({arealDensity: 1.35, youngModulus: 1e9, thickness: 1e-3, poissonRatio: 0.3, bending: 'none', orthotropic: {...FAB, warpDirection: dir}, ...extra});
@@ -101,7 +101,7 @@ const fabricTear = () => memo('cloth/fabric-tear', async () => {
   for (let s = 1; s <= 200; s++) {
     const T = strength * s / 160;
     for (let j = 0; j <= nz; j++) cloth.setNodalForce(g.node(nx, j), [T * W / nz * (j === 0 || j === nz ? 0.5 : 1), 0, 0]);
-    cloth.step(); if (cloth.tornCount > 0) return T / strength;
+    cloth.step(); if (cloth.cutCount > 0) return T / strength;
   }
   return Infinity;
 });
@@ -120,7 +120,7 @@ const FABRIC_CASES = [
     measure: async () => { const r = await fabricSquare(); return {value: r.centre, reference: r.series}; }},
   {id: 'cloth.membrane.reactions', title: 'Pretensioned square membrane: support reactions', quantity: 'sum of the vertical reactions of the held edges', unit: 'N', test: FT.square, file: FABRIC_FILE,
     reference: {formula: 'sum R = applied load', value: null}, tolerance: relative(1e-6), measure: async () => { const r = await fabricSquare(); return {value: r.reaction, reference: r.load}; }},
-  {id: 'cloth.fabric.tear-onset', title: 'Tearing: load at which an intact strip starts to tear', quantity: 'end load / (strength x width) at the first torn triangle, 0.6% load steps', unit: '1', test: FT.tear, file: FABRIC_FILE,
+  {id: 'cloth.fabric.tear-onset', title: 'Tearing: load at which an intact strip starts to tear', quantity: 'end load / (strength x width) at the first cut edge, 0.6% load steps', unit: '1', test: FT.tear, file: FABRIC_FILE,
     reference: {formula: 'T = strength', value: 1}, tolerance: upper(0.12), note: 'The criterion reads the second Piola-Kirchhoff resultant at 10% strain; the nominal end load is up to 1.1 times it.', measure: fabricTear},
 ];
 

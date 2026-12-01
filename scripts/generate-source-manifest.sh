@@ -11,6 +11,7 @@ list_source_files() {
     ! -path './.git' \
     ! -path './.git/*' \
     ! -path './.anchor/*' \
+    ! -path './.claude/*' \
     ! -path './node_modules/*' \
     ! -path './benchmarks/engines/node_modules/*' \
     ! -path './dist/*' \
