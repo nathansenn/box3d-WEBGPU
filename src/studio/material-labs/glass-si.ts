@@ -54,6 +54,14 @@ export const CRACK_SPEED=DICING_SPEED;
  * glass bifurcated "when the effective stress intensity factor reached twice its value at initiation" (an Auburn University
  * dissertation, etd.auburn.edu handle 10415/8444, as quoted by a search; not opened: unverified). */
 export const CRACK_BRANCHING=2;
+/** A crack of one cell's length (CRACK_CELLS.minCell, l) starting at the edge of a hole in a bent plate: its stress
+ * intensity is that of an edge crack, 1.12, in the hole's concentrated stress, k_t sigma, so K = F 1.12 k_t sigma sqrt(pi l),
+ * the K of a crack of length (1.12 k_t)^2 l in the plain stress, m. k_t = (5 + 3 nu) / (3 + nu) = 1.77 is the stress
+ * concentration at a circular hole in a plate under bending (classical plate theory; quoted from memory, not from an opened
+ * source: unverified). The short-crack form (not the hole's radius) keeps it from growing with the hole. */
+export const NOTCH=(1.12*(5+3*.23)/(3+.23))**2*CRACK_CELLS.minCell;
+/** How long after the latest break the plate keeps the short steps of running cracks, s. */
+const RUNNING=1e-3;
 /** Rubber of the clamp pads (natural rubber, library) and their geometry from the rig: 24 mm thick, 210 mm tall, 55 mm over the pane edge. */
 const PAD={thickness:.024,height:.21,overlap:.055};
 /** Heights of the pads' centres, m (on both edges, x = +-1.32 m). */
@@ -198,6 +206,10 @@ export class GlassModel extends LabModel {
    * bonds it crosses. */
   private cellNodes:Int32Array;private cellWeights:Float64Array;private cellBlock:Int32Array[];
   private facetNodes:Int32Array;private facetWeights:Float64Array;private facetBonds:Int32Array[];
+  /** Plate step while cracks run: the smallest cell spacing over the crack speed, s. */
+  private readonly crackStep:number;
+  /** 1 for plate nodes on a crack's flank (a bond of theirs is broken). */
+  private flank:Uint8Array;
   private moments:Float64Array;private membrane:Float64Array;private largestCell=0;
   /** `refine`: a finer grid around the impact (GlassRefinement); default none. */
   readonly refine:GlassRefinement|null;
@@ -250,8 +262,8 @@ export class GlassModel extends LabModel {
     const mesh=this.mesh=new CrackTessellation({width:r.panelWidth,height:r.panelHeight,origin:[x0,y0],impact:[this.impactX,r.panelCenterY],seed:s.seed,
       // On the refined grid the cells near the impact shrink with the plate's cells (they should not be finer than the mechanics).
       ...(this.refine?{cells:{minCell:CRACK_CELLS.minCell/this.refine.factor}}:{})});
-    this.cracks=new CrackNetwork(mesh,{strength:spec.strength,prestress:spec.prestress,toughness:spec.toughness,bendingFactor:(1+nu)/(3+nu),speed:CRACK_SPEED,branch:CRACK_BRANCHING,dicingSpeed:spec.dicing?DICING_SPEED:0});
-    const C=mesh.cellCount,F=mesh.facetCount;
+    this.cracks=new CrackNetwork(mesh,{strength:spec.strength,prestress:spec.prestress,toughness:spec.toughness,bendingFactor:(1+nu)/(3+nu),speed:CRACK_SPEED,branch:CRACK_BRANCHING,dicingSpeed:spec.dicing?DICING_SPEED:0,shield:this.refine?CRACK_CELLS.minCell/this.refine.factor:CRACK_CELLS.minCell});
+    const C=mesh.cellCount,F=mesh.facetCount;this.crackStep=(this.refine?CRACK_CELLS.minCell/this.refine.factor:CRACK_CELLS.minCell)/CRACK_SPEED;
     this.gone=new Uint8Array(C);this.clamped=new Uint8Array(C);this.cellW=new Float64Array(C);this.cellV=new Float64Array(C);this.cellGx=new Float64Array(C);this.cellGy=new Float64Array(C);
     this.allocate(C);
     for(let c=0;c<C;c++){
@@ -290,7 +302,7 @@ export class GlassModel extends LabModel {
       }
       this.facetBonds.push(Int32Array.from(list));
     }
-    this.moments=new Float64Array(3*plate.nodeCount);this.membrane=new Float64Array(3*plate.nodeCount);
+    this.flank=new Uint8Array(plate.nodeCount);this.moments=new Float64Array(3*plate.nodeCount);this.membrane=new Float64Array(3*plate.nodeCount);
     this.frame.cracks=new Uint8Array(F);this.frame.actuator=this.angle;
     this.rigid=options.fragments?new GlassFragmentWorld(options.fragments,this.thickness):null;
     this.sync();
@@ -338,9 +350,9 @@ export class GlassModel extends LabModel {
     if(!Number.isFinite(dt)||dt<=0||dt>.25)throw new Error('Glass step must be in (0, 0.25] seconds');
     // Equal sub-steps: symplectic Euler gains energy when its step length changes from one step to the next,
     // so the step is set once per tick and only shortened (for the rest of the tick) when a crack lowers the limit.
-    const plate=this.plate,start=this.frame.time,angle0=this.angle;this.reach(dt);let left=dt,h=dt/Math.ceil(dt/(.9*plate.stableTimeStep()));
+    const plate=this.plate,start=this.frame.time,angle0=this.angle;this.reach(dt);let left=dt,h=dt/Math.ceil(dt/this.stepLimit());
     while(left>1e-12){
-      if(h>.9*plate.stableTimeStep())h=left/Math.ceil(left/(.9*plate.stableTimeStep()));
+      if(h>this.stepLimit())h=left/Math.ceil(left/this.stepLimit());
       h=Math.min(h,left);
       const tangent=glassBobTangent(this.angle);
       // Gravity on the bob: potential m g y(angle), so the generalized force is -m g dy/dangle.
@@ -353,7 +365,7 @@ export class GlassModel extends LabModel {
         // tightening within a step), the plate refuses the step without changing its state, and the rest of the tick is
         // split again from the new limit.
         try{plate.advance(h);}
-        catch(error){if((error as {code?:string}).code!=='UNSTABLE_TIME_STEP')throw error;h=left/Math.ceil(left/(.9*plate.stableTimeStep()));continue;}
+        catch(error){if((error as {code?:string}).code!=='UNSTABLE_TIME_STEP')throw error;h=left/Math.ceil(left/this.stepLimit());continue;}
         if(this.crack())this.cracked=true;
       }
       this.substeps++;
@@ -369,12 +381,20 @@ export class GlassModel extends LabModel {
     this.peakStress=this.cracks.peakStress;
     this.sync();
   }
-  /** The surface stress at every intact facet, from the plate's moments and membrane forces at the four nodes around its
-   * midpoint (those still in the plate): on each face sigma = N / t +- 6 M / t^2. The network gets the stress normal to the
-   * facet (the larger face) for initiation, and the largest principal stress of either face and its direction for
+  /** Longest plate step: 0.9 of the stability limit, and while cracks run (a facet broke within the last millisecond, or a
+   * crack tip is driven to at least half the toughness) the time a crack takes to cross one cell at the crack speed. A crack
+   * then advances about a cell per step and each step's stress field includes the relief of the cracks already open; with
+   * the stability step alone (about 0.2 ms) a crack crossed 0.3 m, three cells, in a field that did not yet know of the
+   * cracks beside it, and the cracks near the impact branched and closed into rings. */
+  private stepLimit():number {
+    const stable=.9*this.plate.stableTimeStep(),net=this.cracks;
+    return net.breakTime>=0&&(this.plate.time-net.lastBreak<RUNNING||net.drive>=.5)?Math.min(stable,this.crackStep):stable;
+  }
+  /** The surface stress the crack network reads, from the plate's moments and membrane forces (on each face sigma = N / t
+   * +- 6 M / t^2): normal to a facet, at its midpoint, for initiation; at a crack tip, off the crack's flanks, for
    * propagation. Then the network's rules break facets, and the plate's bonds they cross break with them. */
   private crack():boolean {
-    const plate=this.plate,net=this.cracks,mesh=this.mesh,M=this.moments,NF=this.membrane,t=this.thickness,t2=t*t,active=plate.active;
+    const plate=this.plate,net=this.cracks,mesh=this.mesh,M=this.moments,NF=this.membrane,t=this.thickness,t2=t*t,active=plate.active,flank=this.flank;
     plate.nodeMoments(M);const membrane=plate.nodeMembraneForces(NF);
     // A facet initiates only where the surface stress reaches the strength. Each node's bound (|N| / t + 6 |M| / t^2, summed
     // over the three components: above any normal or principal stress of either face, and so above any value interpolated
@@ -383,24 +403,34 @@ export class GlassModel extends LabModel {
     let bound=0;
     for(let n=0;n<plate.nodeCount;n++){if(!active[n])continue;const b=6*(Math.abs(M[3*n])+Math.abs(M[3*n+1])+Math.abs(M[3*n+2]))/t2+(membrane?(Math.abs(NF[3*n])+Math.abs(NF[3*n+1])+Math.abs(NF[3*n+2]))/t:0);if(b>bound)bound=b;}
     const initiate=net.dicing||bound>=net.law.strength+net.law.prestress||(net.breakTime<0&&bound>net.peakStress);
-    const evaluate=(f:number,tip:boolean)=>{
-      const nx=mesh.facetNormal[2*f],ny=mesh.facetNormal[2*f+1];
-      let w=0,a=0,d=0,c=0,p=0,q=0,r=0;
-      for(let k=4*f;k<4*f+4;k++){
-        const n=this.facetNodes[k],g=this.facetWeights[k];if(!active[n]||g===0)continue;
-        w+=g;a+=g*M[3*n];d+=g*M[3*n+1];c+=g*M[3*n+2];if(membrane){p+=g*NF[3*n];q+=g*NF[3*n+1];r+=g*NF[3*n+2];}
-      }
-      if(w===0){net.stress[f]=0;net.principal[f]=0;return;}
+    const tensor=(w:number,a:number,d:number,c:number,p:number,q:number,r:number,out:Float64Array)=>{
       a/=w;d/=w;c/=w;p/=w*t;q/=w*t;r/=w*t;
-      if(!tip){net.stress[f]=nx*nx*p+ny*ny*q+2*nx*ny*r+6*Math.abs(nx*nx*a+ny*ny*d+2*nx*ny*c)/t2;return;}
-      let top=-Infinity,angle=0;
-      for(let side=1;side>=-1;side-=2){
-        const sx=p+side*6*a/t2,sy=q+side*6*d/t2,sxy=r+side*6*c/t2,one=.5*(sx+sy)+Math.hypot(.5*(sx-sy),sxy);
-        if(one>top){top=one;angle=.5*Math.atan2(2*sxy,sx-sy);}
-      }
-      net.principal[f]=top;net.direction[2*f]=Math.cos(angle);net.direction[2*f+1]=Math.sin(angle);
+      out[0]=p+6*a/t2;out[1]=q+6*d/t2;out[2]=r+6*c/t2;out[3]=p-6*a/t2;out[4]=q-6*d/t2;out[5]=r-6*c/t2;
     };
-    const fresh=net.update(plate.time,evaluate,initiate);if(!fresh.length)return false;
+    // Initiation: the stress normal to a facet, from the four grid nodes round its midpoint (those still in the plate).
+    const evaluate=(f:number)=>{
+      const nx=mesh.facetNormal[2*f],ny=mesh.facetNormal[2*f+1];let w=0,a=0,d=0,c=0,p=0,q=0,r=0;
+      for(let k=4*f;k<4*f+4;k++){const n=this.facetNodes[k],g=this.facetWeights[k];if(!active[n]||g===0)continue;w+=g;a+=g*M[3*n];d+=g*M[3*n+1];c+=g*M[3*n+2];if(membrane){p+=g*NF[3*n];q+=g*NF[3*n+1];r+=g*NF[3*n+2];}}
+      if(w===0){net.stress[f]=0;return;}
+      net.stress[f]=(nx*nx*p+ny*ny*q+2*nx*ny*r)/(w*t)+6*Math.abs(nx*nx*a+ny*ny*d+2*nx*ny*c)/(w*t2);
+    };
+    // A crack tip runs in the stress the plate carries there, not in the relief beside the crack's own flanks: a node on a
+    // flank (one of its bonds broken) has lost the moment across the crack, so beside a running radial crack the plate's hoop
+    // stress reads zero and its radial stress largest. The tip reads the grid nodes round it that no crack touches: of the
+    // four round it by their bilinear weights, else of the 4 x 4 round it by inverse distance, else the four as they are.
+    const tipStress=(v:number,out:Float64Array)=>{
+      const x=mesh.vertexX[v],y=mesh.vertexY[v],x0=plate.origin[0],y0=plate.origin[1];
+      const below=(lines:Float64Array,val:number)=>{let lo=0,hi=lines.length-2;if(val<=lines[0])return 0;while(lo<hi){const mid=(lo+hi+1)>>1;if(lines[mid]<=val)lo=mid;else hi=mid-1;}return lo;};
+      const i=below(plate.xs,x-x0),j=below(plate.ys,y-y0),u=Math.max(0,Math.min(1,(x-x0-plate.xs[i])/plate.dx[i])),s=Math.max(0,Math.min(1,(y-y0-plate.ys[j])/plate.dy[j]));
+      let w=0,a=0,d=0,c=0,p=0,q=0,r=0;const add=(n:number,g:number)=>{w+=g;a+=g*M[3*n];d+=g*M[3*n+1];c+=g*M[3*n+2];if(membrane){p+=g*NF[3*n];q+=g*NF[3*n+1];r+=g*NF[3*n+2];}};
+      const four:[number,number][]=[[j*plate.nx+i,(1-u)*(1-s)],[j*plate.nx+i+1,u*(1-s)],[(j+1)*plate.nx+i,(1-u)*s],[(j+1)*plate.nx+i+1,u*s]];
+      for(const [n,g] of four)if(active[n]&&!flank[n]&&g>0)add(n,g);
+      if(w===0)for(let jj=Math.max(0,j-1);jj<=Math.min(plate.cy,j+2);jj++)for(let ii=Math.max(0,i-1);ii<=Math.min(plate.cx,i+2);ii++){const n=jj*plate.nx+ii;if(active[n]&&!flank[n])add(n,1/Math.max(1e-3,Math.hypot(plate.x(n)-x,plate.y(n)-y)));}
+      if(w===0)for(const [n,g] of four)if(active[n]&&g>0)add(n,g);
+      if(w===0){out.fill(0);return;}
+      tensor(w,a,d,c,p,q,r,out);
+    };
+    const fresh=net.update(plate.time,evaluate,tipStress,initiate);if(!fresh.length)return false;
     this.breakPlate(fresh);
     if(plate.breakTime<0){plate.breakTime=net.breakTime;plate.breakOrigin[0]=net.origin[0];plate.breakOrigin[1]=net.origin[1];}
     return true;
@@ -409,6 +439,7 @@ export class GlassModel extends LabModel {
   private breakPlate(facets:number[]):void {
     const bonds:number[]=[];for(const f of facets)for(const b of this.facetBonds[f])bonds.push(b);
     if(bonds.length)this.plate.breakBonds(bonds);
+    for(const b of bonds){const [p,q]=this.plate.bondNodes(b);this.flank[p]=this.flank[q]=1;}
   }
   /** Lets go of every piece no clamp pad holds (cells joined by intact facets with no pressed cell among them), each as one
    * rigid fragment; laminated and wired glass keep every piece (the layer bridges each crack). Cells whose plate nodes no
@@ -444,6 +475,24 @@ export class GlassModel extends LabModel {
     }
     const root=net.pieces(),seen=new Set<number>();for(let c=0;c<C;c++)if(!this.gone[c])seen.add(root[c]);
     this.fragmentCount=seen.size+this.fragments.length;
+    this.findRims();
+  }
+  /** The rims of the holes the released pieces left: the gone cells in connected groups (across any facet), each a hole
+   * about its centroid; a vertex on a hole's edge that also has an intact facet between two cells still in the plate is a
+   * notch from which a crack can start, outward from the hole's centre, as a crack of length NOTCH. */
+  private findRims():void {
+    const mesh=this.mesh,net=this.cracks,C=mesh.cellCount,parent=new Int32Array(C);for(let c=0;c<C;c++)parent[c]=c;
+    const find=(c:number):number=>{while(parent[c]!==c){parent[c]=parent[parent[c]];c=parent[c];}return c;};
+    for(let f=0;f<mesh.facetCount;f++){const a=mesh.facetCells[2*f],b=mesh.facetCells[2*f+1];if(this.gone[a]&&this.gone[b]){const ra=find(a),rb=find(b);if(ra!==rb)parent[Math.max(ra,rb)]=Math.min(ra,rb);}}
+    const area=new Map<number,number>(),cx=new Map<number,number>(),cy=new Map<number,number>();
+    for(let c=0;c<C;c++)if(this.gone[c]){const r=find(c),A=mesh.area[c];area.set(r,(area.get(r)??0)+A);cx.set(r,(cx.get(r)??0)+A*mesh.cx[c]);cy.set(r,(cy.get(r)??0)+A*mesh.cy[c]);}
+    for(let v=0;v<mesh.vertexCount;v++){
+      if(mesh.vertexEdge[v]||net.rim.has(v))continue;let hole=-1,open=false;
+      for(const f of mesh.vertexFacets[v]){const a=mesh.facetCells[2*f],b=mesh.facetCells[2*f+1];if(this.gone[a])hole=find(a);else if(this.gone[b])hole=find(b);else if(!net.broken[f])open=true;}
+      if(hole<0||!open)continue;
+      const A=area.get(hole)!,x=cx.get(hole)!/A,y=cy.get(hole)!/A,dx=mesh.vertexX[v]-x,dy=mesh.vertexY[v]-y,l=Math.hypot(dx,dy)||1;
+      net.rim.set(v,{a:NOTCH,hx:dx/l,hy:dy/l,t:this.plate.time});
+    }
   }
   /** One piece leaves the plate as a rigid fragment: mass and inertia from its cells (each a lamina at its centroid, the
    * plate's deflection there), velocity and spin the least-squares rigid fit of the plate's velocity at the cells, angular

@@ -8,13 +8,17 @@
 //
 // Fracture rules (CrackNetwork.update), with the sources in the doc:
 // - initiation: an intact facet breaks when the surface stress normal to it (bending plus membrane, on either face) less
-//   the prestress reaches the flexural strength (a surface flaw opens);
-// - propagation: from the tip of a crack (a vertex with one broken facet) the crack runs on when the stress intensity
-//   K = F sigma_1 sqrt(pi a) reaches the fracture toughness K_Ic, with sigma_1 the largest principal surface stress there, a
-//   the crack's length behind the tip and F the bending factor of a through crack in a plate. It runs perpendicular to
-//   sigma_1 (the maximum principal stress criterion): into the facet whose direction is closest to that, and also into the
-//   other when K reaches `branch` times K_Ic (crack branching). On a Voronoi network the path zig-zags about that direction.
-//   A crack stops at the pane's edge or where it meets another crack;
+//   the prestress reaches the flexural strength (a surface flaw opens); in one step no two flaws open within a cell;
+// - notches: a vertex on the edge of a hole, where pieces have gone, starts a crack as the tip of a crack (`rim`);
+// - propagation: a crack tip (a vertex with one broken facet) carries the direction the crack is running in. The surface
+//   stress the glass carries at the tip (read off the crack's flanks) resolved on that direction gives the opening and
+//   sliding stress intensities K_I = F sigma_nn sqrt(pi a), K_II = F tau sqrt(pi a), with a the crack's length behind the
+//   tip and F the bending factor of a through crack in a plate. By the maximum tangential stress criterion (Erdogan and Sih
+//   1963) the crack kinks by theta = 2 atan((1 - sqrt(1 + 8 r^2)) / (4 r)), r = K_II / K_I, and runs when the effective
+//   K_I cos^3(theta/2) - 3/2 K_II cos(theta/2) sin(theta) reaches the toughness K_Ic: it keeps straight where nothing shears
+//   it, and turns smoothly with the stress. It enters the facet closest to that direction (the Voronoi path zig-zags about
+//   it, the crack's own direction does not wander with the zig-zag) and, when the effective K reaches `branch` times K_Ic,
+//   also the next closest (crack branching). A crack stops at the pane's edge or where it meets another crack;
 // - speed: a crack's tip moves at most at `speed` (the terminal crack speed of soda-lime glass), facet by facet;
 // - dicing (toughened glass): after the first crack every facet within dicingSpeed (t - t0) of its origin breaks.
 import {random} from './lab-model';
@@ -188,14 +192,9 @@ export class CrackTessellation {
   }
 }
 
-/** Cosine of the largest turn, 75 degrees, of a running crack from one facet to the next. A running crack is directionally
- * stable: it follows the principal stress and curves, it does not turn back on itself. On the Voronoi network the facets at
- * a vertex meet at about 120 degrees, so a crack going straight on the average turns about 60 degrees at each vertex,
- * alternately left and right; 75 degrees lets it do that and forbids the sharper turns that would wrap it round in a ring
- * (with no limit the network shattered a disc round the impact larger than the bob and no crack left it). Where a vertex
- * offers no facet within 75 degrees the crack may turn up to 105. The bound is a modelling choice of this discretisation,
- * not a measured value. */
-export const TURN=Math.cos(75*Math.PI/180);
+/** Kink angle of the maximum tangential stress criterion for a mode ratio r = K_II / K_I (K_I > 0), radians (Erdogan and
+ * Sih 1963): the direction in which the hoop stress at the tip is largest. */
+export function kinkAngle(r:number):number {return Math.abs(r)<1e-12?0:2*Math.atan((1-Math.sqrt(1+8*r*r))/(4*r));}
 /** The fracture law of the network, SI. */
 export interface CrackLaw {
   /** Flexural (surface) strength and residual surface compression, Pa: a facet initiates at strength + prestress. */
@@ -204,11 +203,12 @@ export interface CrackLaw {
   toughness:number;bendingFactor:number;
   /** Largest crack speed, m/s; K / K_Ic at which a running crack branches; speed of the dicing front (0: none), m/s. */
   speed:number;branch:number;dicingSpeed:number;
+  /** Distance within which a crack opened in a step keeps another flaw from opening in the same step, m (a cell). */
+  shield:number;
 }
 
 /** Which facets of a tessellation are broken, when, and how long the crack is that reached each. The caller fills `stress`
- * (the surface stress normal to each facet, Pa), `principal` (the largest principal surface stress at each facet's midpoint,
- * Pa) and `direction` (the unit vector, x and y, along which that principal stress acts), then calls update. */
+ * (the surface stress normal to each facet, Pa) and gives the surface stress at a crack tip, then calls update. */
 export class CrackNetwork {
   readonly broken:Uint8Array;
   /** Per facet: the time its crack reached its far end, s, and the crack's length there, m. */
@@ -217,77 +217,102 @@ export class CrackNetwork {
   readonly cause:Uint8Array;
   /** Per facet a crack ran into: the crack direction it ran with (unit, x and y). */
   readonly heading:Float64Array;
-  readonly stress:Float64Array;readonly principal:Float64Array;readonly direction:Float64Array;
+  readonly stress:Float64Array;
   /** Broken facets at each vertex. */
-  private brokenAt:Uint8Array;private tips:number[]=[];private seen:Uint32Array;private seenTip:Uint32Array;private stamp=0;
+  private brokenAt:Uint8Array;private tips:number[]=[];private seen:Uint32Array;private stamp=0;private tipStress=new Float64Array(6);
   breakTime=-1;readonly origin:[number,number]=[0,0];
   /** Largest facet stress seen before the first crack, Pa. */
   peakStress=0;count=0;
+  /** Notches on the rim of a hole (where pieces have gone), by vertex: the length a of the crack it acts as (m), the
+   * outward direction, the time the hole opened. A crack starts from a notch as from a crack tip of length a. Set by the
+   * caller (GlassModel: an edge crack of one cell in the hole's concentrated stress). */
+  readonly rim=new Map<number,{a:number;hx:number;hy:number;t:number}>();
+  /** Time of the latest break, s, and the largest K / K_Ic at an open crack tip in the latest update. */
+  lastBreak=-Infinity;drive=0;
   readonly mesh:CrackTessellation;readonly law:CrackLaw;
   constructor(mesh:CrackTessellation,law:CrackLaw){
     this.mesh=mesh;this.law=law;const F=mesh.facetCount;this.broken=new Uint8Array(F);this.time=new Float64Array(F);this.length=new Float64Array(F);this.cause=new Uint8Array(F);this.heading=new Float64Array(2*F);
-    this.stress=new Float64Array(F);this.principal=new Float64Array(F);this.direction=new Float64Array(2*F);this.brokenAt=new Uint8Array(mesh.vertexCount);this.seen=new Uint32Array(F);this.seenTip=new Uint32Array(F);
+    this.stress=new Float64Array(F);this.brokenAt=new Uint8Array(mesh.vertexCount);this.seen=new Uint32Array(F);
   }
   /** True while a dicing front is still sweeping the pane. */
   get dicing():boolean {return this.law.dicingSpeed>0&&this.breakTime>=0&&this.count<this.mesh.facetCount;}
   /** Breaks facet f, reached at time t by a crack of length `a` at its far end. */
   breakFacet(f:number,t:number,a:number,cause:number,out:number[]):void {
-    if(this.broken[f])return;this.broken[f]=1;this.time[f]=t;this.length[f]=a;this.cause[f]=cause;this.count++;out.push(f);
+    if(this.broken[f])return;this.broken[f]=1;this.time[f]=t;if(t>this.lastBreak)this.lastBreak=t;this.length[f]=a;this.cause[f]=cause;this.count++;out.push(f);
     for(const v of [this.mesh.facetEnds[2*f],this.mesh.facetEnds[2*f+1]]){if(++this.brokenAt[v]===1&&!this.mesh.vertexEdge[v])this.tips.push(v);}
     if(this.breakTime<0){this.breakTime=t;this.origin[0]=this.mesh.facetMid[2*f];this.origin[1]=this.mesh.facetMid[2*f+1];}
   }
-  /** Breaks the facets the rules break at time t, from `stress` (initiation) and `principal`, `direction` (propagation);
-   * returns them. `evaluate(f, tip)` fills a facet's `stress` (tip false) or its `principal` and `direction` (tip true); it
-   * is called at most once each per facet. With `initiate` false no facet is checked for initiation (the caller knows none
-   * can reach the strength), and only the facets at crack tips are evaluated. */
-  update(t:number,evaluate:(f:number,tip:boolean)=>void,initiate=true):number[] {
-    const m=this.mesh,L=this.law,F=m.facetCount,out:number[]=[],limit=L.strength+L.prestress,stamp=++this.stamp,seen=this.seen,seenTip=this.seenTip;
-    const read=(f:number)=>{if(seen[f]!==stamp){seen[f]=stamp;evaluate(f,false);}};
-    const readTip=(f:number)=>{if(seenTip[f]!==stamp){seenTip[f]=stamp;evaluate(f,true);}};
-    if(initiate)for(let f=0;f<F;f++){
-      if(this.broken[f])continue;read(f);const s=this.stress[f];
-      if(this.breakTime<0&&s>this.peakStress)this.peakStress=s;
-      if(s>=limit)this.breakFacet(f,t,m.facetLength[f],1,out);
+  /** Breaks the facets the rules break at time t and returns them. `evaluate(f)` fills `stress[f]` (called at most once per
+   * facet); `tipStress(v, out)` gives the surface stress the glass carries at vertex v, [s_x, s_y, s_xy] of one face and then of
+   * the other, Pa. With `initiate` false no facet is checked for initiation (the caller knows none can reach the strength). */
+  update(t:number,evaluate:(f:number)=>void,tipStress:(v:number,out:Float64Array)=>void,initiate=true):number[] {
+    const m=this.mesh,L=this.law,F=m.facetCount,out:number[]=[],limit=L.strength+L.prestress,stamp=++this.stamp,seen=this.seen,S=this.tipStress;
+    const read=(f:number)=>{if(seen[f]!==stamp){seen[f]=stamp;evaluate(f);}};
+    if(initiate){
+      // A flaw opens where the stress reaches the strength. The first crack relieves the glass round it, which the plate's
+      // stress shows only from the next step: so in one step a facet opens only if no crack is within one cell of it (at the
+      // centre of an impact the stress is the same in every direction, and every facet of the central cell would otherwise
+      // open at once and punch the cell out). The facets are taken in order of stress.
+      const open:number[]=[];
+      for(let f=0;f<F;f++){
+        if(this.broken[f])continue;read(f);const s=this.stress[f];
+        if(this.breakTime<0&&s>this.peakStress)this.peakStress=s;
+        if(s>=limit)open.push(f);
+      }
+      open.sort((a,b)=>this.stress[b]-this.stress[a]);
+      for(const f of open){
+        let near=false;for(const v of [m.facetEnds[2*f],m.facetEnds[2*f+1]])if(this.brokenAt[v]){near=true;break;}
+        if(!near)for(const g of out)if(Math.hypot(m.facetMid[2*f]-m.facetMid[2*g],m.facetMid[2*f+1]-m.facetMid[2*g+1])<L.shield){near=true;break;}
+        if(!near)this.breakFacet(f,t,m.facetLength[f],1,out);
+      }
     }
     if(L.dicingSpeed>0&&this.breakTime>=0){
       const reach=L.dicingSpeed*(t-this.breakTime);
       for(let f=0;f<F;f++)if(!this.broken[f]&&Math.hypot(m.facetMid[2*f]-this.origin[0],m.facetMid[2*f+1]-this.origin[1])<=reach)this.breakFacet(f,t,m.facetLength[f],4,out);
     }
     // Propagation from the tips, facet by facet, as far as the crack speed allows by t.
+    this.drive=0;
     for(let changed=true;changed;){
       changed=false;const tips=this.tips;this.tips=[];
-      for(const v of tips){
-        if(this.brokenAt[v]!==1){continue;}
-        let g=-1;for(const f of m.vertexFacets[v])if(this.broken[f]){g=f;break;}
-        const a=this.length[g],t0=this.time[g],x=m.vertexX[v],y=m.vertexY[v];let best=-1,second=-1,kBest=0,aBest=-2,aSecond=-2,sharp=-1,aSharp=-2,bx=0,by=0,cx=0,cy=0,sx=0,sy=0;
-        // The direction the crack arrives in (from the far end of its last facet to the tip).
-        const eg=m.facetEnds[2*g]===v?1:0,lg=m.facetLength[g]||1,inX=(x-m.facetPoints[4*g+2*eg])/lg,inY=(y-m.facetPoints[4*g+2*eg+1])/lg;
-        // The way the crack is heading: the direction it ran last (perpendicular to sigma_1), or from a facet that opened on
-        // its own, along that facet. The crack direction at the next facet is turned to agree with it, so that a crack never
-        // reverses where its path turns across sigma_1.
-        const run=this.cause[g]===2||this.cause[g]===3,hx=run?this.heading[2*g]:inX,hy=run?this.heading[2*g+1]:inY;
-        for(const f of m.vertexFacets[v]){
-          if(this.broken[f])continue;readTip(f);
-          const K=L.bendingFactor*this.principal[f]*Math.sqrt(Math.PI*a);if(K<L.toughness)continue;
-          // How well the facet runs perpendicular to the principal stress, onward: its direction against the crack direction
-          // (perpendicular to sigma_1, turned to point the way the crack came), 1 exactly, -1 back.
-          const e=m.facetEnds[2*f]===v?1:0,l=m.facetLength[f]||1,dx=(m.facetPoints[4*f+2*e]-x)/l,dy=(m.facetPoints[4*f+2*e+1]-y)/l;
-          let tx=-this.direction[2*f+1],ty=this.direction[2*f];if(tx*hx+ty*hy<0){tx=-tx;ty=-ty;}
-          const align=dx*tx+dy*ty;if(align<=0)continue;
-          // A running crack does not turn back: it goes on within TURN of the way it came. Where the network offers no such
-          // facet it takes the best of those within 105 degrees that still lead onward, rather than stop for want of a path.
-          const turn=dx*inX+dy*inY;if(turn<TURN){if(turn>=-TURN&&align>aSharp){sharp=f;aSharp=align;sx=tx;sy=ty;}continue;}
-          if(align>aBest){second=best;aSecond=aBest;cx=bx;cy=by;best=f;aBest=align;kBest=K;bx=tx;by=ty;}else if(align>aSecond){second=f;aSecond=align;cx=tx;cy=ty;}
+      // Notches on the edge of a hole: a crack may start there as from the tip of a crack as long as the hole is wide.
+      const rims=[...this.rim.keys()];
+      for(const v of [...tips,...rims]){
+        const notch=this.rim.get(v),isTip=!notch||tips.includes(v);
+        let a:number,t0:number,hx:number,hy:number,g=-1;const x=m.vertexX[v],y=m.vertexY[v];
+        if(notch&&this.brokenAt[v]!==1){a=notch.a;t0=notch.t;hx=notch.hx;hy=notch.hy;}
+        else{
+          if(this.brokenAt[v]!==1||!isTip){continue;}
+          for(const f of m.vertexFacets[v])if(this.broken[f]){g=f;break;}
+          a=this.length[g];t0=this.time[g];
+          // The way the crack is running: as it ran into its last facet, or, from a facet that opened on its own, along it.
+          const eg=m.facetEnds[2*g]===v?1:0,lg=m.facetLength[g]||1,run=this.cause[g]===2||this.cause[g]===3;
+          hx=run?this.heading[2*g]:(x-m.facetPoints[4*g+2*eg])/lg;hy=run?this.heading[2*g+1]:(y-m.facetPoints[4*g+2*eg+1])/lg;
         }
-        if(best<0&&sharp>=0){best=sharp;kBest=0;bx=sx;by=sy;}
+        const keep=()=>{if(!notch)this.tips.push(v);};
+        // Opening and sliding stress across the crack's line at the tip, on the face where the crack opens more.
+        tipStress(v,S);let kI=-Infinity,kII=0;const nx=-hy,ny=hx,root=L.bendingFactor*Math.sqrt(Math.PI*a);
+        for(const o of [0,3]){const sn=nx*nx*S[o]+ny*ny*S[o+1]+2*nx*ny*S[o+2],tau=nx*hx*S[o]+ny*hy*S[o+1]+(nx*hy+ny*hx)*S[o+2];if(sn*root>kI){kI=sn*root;kII=tau*root;}}
+        if(kI<=0){keep();continue;}
+        const theta=kinkAngle(kII/kI),c=Math.cos(theta/2),K=c*(kI*c*c-1.5*kII*Math.sin(theta));
+        if(K>this.drive*L.toughness)this.drive=K/L.toughness;
+        if(K<L.toughness){keep();continue;}
+        // The new direction: the heading turned by the kink angle (towards the side the sliding stress pushes).
+        const ct=Math.cos(theta),st=Math.sin(theta),dx0=hx*ct-hy*st,dy0=hx*st+hy*ct;
+        let best=-1,second=-1,aBest=0,aSecond=0;
+        for(const f of m.vertexFacets[v]){
+          if(this.broken[f])continue;
+          const e=m.facetEnds[2*f]===v?1:0,l=m.facetLength[f]||1,align=((m.facetPoints[4*f+2*e]-x)*dx0+(m.facetPoints[4*f+2*e+1]-y)*dy0)/l;
+          if(align>aBest){second=best;aSecond=aBest;best=f;aBest=align;}else if(align>aSecond){second=f;aSecond=align;}
+        }
         // The crack reaches the chosen facet's far end only after its length at the crack speed: until then it waits.
-        if(best<0||t0+m.facetLength[best]/L.speed>t){this.tips.push(v);continue;}
+        if(best<0||t0+m.facetLength[best]/L.speed>t){keep();continue;}
+        if(notch&&this.brokenAt[v]!==1)this.rim.delete(v);
         if(second>=0&&t0+m.facetLength[second]/L.speed>t)second=-1;
         // A branch shares the crack's energy with the other: each goes on as a crack of half the length (K / sqrt 2), so a
-        // crack branches again only once it has doubled its length.
-        const branching=second>=0&&kBest>=L.branch*L.toughness,ahead=branching?a/2:a;
-        this.breakFacet(best,t0+m.facetLength[best]/L.speed,ahead+m.facetLength[best],2,out);this.heading[2*best]=bx;this.heading[2*best+1]=by;changed=true;
-        if(branching){this.breakFacet(second,t0+m.facetLength[second]/L.speed,ahead+m.facetLength[second],3,out);this.heading[2*second]=cx;this.heading[2*second+1]=cy;}
+        // crack branches again only once it has doubled its length. Both keep the crack's direction.
+        const branching=second>=0&&K>=L.branch*L.toughness,ahead=branching?a/2:a;
+        this.breakFacet(best,t0+m.facetLength[best]/L.speed,ahead+m.facetLength[best],2,out);this.heading[2*best]=dx0;this.heading[2*best+1]=dy0;changed=true;
+        if(branching){this.breakFacet(second,t0+m.facetLength[second]/L.speed,ahead+m.facetLength[second],3,out);this.heading[2*second]=dx0;this.heading[2*second+1]=dy0;}
       }
     }
     return out;

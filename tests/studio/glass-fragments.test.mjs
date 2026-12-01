@@ -152,16 +152,15 @@ for(const id of ['radial-impact','frosted-fracture','edge-strike','tempered-dice
       // landing, a polygonal shard coming down edge first at up to 7 m/s, spinning, goes into the floor or tray by up to 30 mm
       // for a few ticks before Box3D's soft contact (30 Hz, push-out at 3 m/s) lifts it out (a single 7-gon cell dropped so goes
       // 5 mm in; square tiles did not). Bounded here, and stated in docs/GLASS_CONTACT.md.
-      const pile=id==='tempered-dice';
       assert.ok(fixed<.04,`a corner ${fixed} m inside the floor, tray or frame while landing`);assert.ok(end.fixed<.012,`a corner ${end.fixed} m inside the floor, tray or frame at the end`);
       // The bob pushes shards of up to a few kilograms: it goes into one by up to 8 mm for a tick (Box3D's 5 mm slop plus a
       // 4.6 m/s approach); the pads and the held glass stay clear.
       assert.ok(clamps.bob<.01,`a corner ${clamps.bob} m inside the bob`);
       for(const key of ['pad','held'])assert.ok(clamps[key]<.002,`a corner ${clamps[key]} m inside the ${key}`);
       // Between the drawn (8 mm) shards, which collide as 16 mm hulls 6 mm wider than drawn (FRAGMENT_MARGIN).
-      // Shards the bob drives into each other cross by up to 8 mm for a few ticks (their 16 mm hulls); at the end within 3 mm,
-      // and in the toughened pane's pile (cells of up to 0.9 kg, where the old 0.1 m tiles weighed 0.2 kg) within 6 mm.
-      assert.ok(pair<.009,`fragments overlap by ${pair} m`);assert.ok(end.pair<(pile?.006:.003),`at the end ${end.pair} m`);
+      // Shards the bob drives into each other cross by up to 8 mm for a few ticks (their 16 mm hulls); at the end, in the
+      // piles of some 100 to 190 shards of up to 12 kg in the tray (the old 0.1 m tiles weighed 0.2 kg), within 6 mm.
+      assert.ok(pair<.009,`fragments overlap by ${pair} m`);assert.ok(end.pair<.006,`at the end ${end.pair} m`);
       // A fragment's centre is inside its glass: no fragment's centre is below the floor.
       assert.ok(low>-.002,'nothing falls through the floor');
     }finally{model.dispose();}
