@@ -5,8 +5,9 @@
  *    S = Y / (1 - nu^2) [(1 - nu) E + nu tr(E) 1], Y = E t (N/m), E the Green strain. `membrane: 'spring'`
  *    replaces it by edge springs (k = Y sum(A) / L^2) for comparison: springs cannot be given a Poisson ratio.
  *    `orthotropic` gives a woven fabric: plane-stress stiffness along warp and weft (N/m), shear and nu_warp-weft,
- *    turned into each triangle's rest axes. `strength` tears triangles whose yarn stress reaches it; `cables`
- *    adds tension-only edge cables.
+ *    turned into each triangle's rest axes. `strength` tears the mesh along its edges where the yarns across an edge
+ *    reach it (the nodes a tear separates are duplicated: no triangle or mass is removed); `cables` adds tension-only
+ *    edge cables.
  *  - Bending: the Koiter plate energy (D/2) [nu tr(L)^2 + (1 - nu) tr(L^2)], D = E t^3 / (12 (1 - nu^2)), on the
  *    triangle-averaged shape operator L = sum over the triangle's interior edges of (theta - theta0) |e| / (2 A) t (x) t,
  *    theta the dihedral angle and t the in-plane normal of the edge. Exact for constant curvature on structured
@@ -53,9 +54,10 @@ export interface ClothMaterial {
    * the in-plane shear stiffness and nu_warp-weft (nu_weft-warp = nu weft / warp). Replaces E t and nu in the membrane
    * (`youngModulus` and `thickness` still set the contact stiffness and offset). 'stvk' membrane only. */
   readonly orthotropic?:{readonly warp:number;readonly weft:number;readonly shear:number;readonly poissonRatio:number;readonly warpDirection:ClothVec3};
-  /** Tearing: tensile strength along the warp and the weft (isotropic: of the largest principal stress resultant), N/m.
-   * At the end of each converged step a triangle whose second Piola-Kirchhoff stress resultant along either yarn has reached its
-   * strength tears: it is removed (no membrane or bending stiffness from then on; its nodes keep their mass). */
+  /** Tearing: tensile strength along the warp and the weft (isotropic: of the normal stress resultant across an edge), N/m.
+   * At the end of each converged step an edge inside the mesh is cut where the yarns that cross it have reached their
+   * strength (second Piola-Kirchhoff resultants; at a crack tip, from the force that holds the tip node), at most one edge
+   * at each node per step; a node whose triangles a cut separates is split in two. Triangles and mass are kept. */
   readonly strength?:{readonly warp:number;readonly weft?:number};
 }
 /** Edge cables and ropes: chains of nodes joined by tension-only bars. */
@@ -160,6 +162,8 @@ export interface ClothStats {
 export interface ClothStaticResult {converged:boolean;iterations:number;residual:number;tolerance:number}
 export interface ClothGrid {positions:Float64Array;triangles:Uint32Array;nx:number;ny:number;node(i:number,j:number):number}
 
+/** A view of an object with its readonly properties writable (the cloth's arrays it replaces when a tear adds nodes). */
+type Mutable<T>={-readonly [K in keyof T]:T[K]};
 const fail=(message:string):never=>{throw new EngineError('INVALID_PAYLOAD',message);};
 const num=(value:unknown,label:string,min:number,max:number):number=>{
   if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)fail(`${label} must be a number in [${min}, ${max}].`);
@@ -254,7 +258,8 @@ export class Cloth {
   /** Y = E t, N/m, and D, N m. */
   readonly membraneStiffness:number;readonly bendingStiffness:number;readonly poissonRatio:number;
   readonly membraneModel:'stvk'|'spring';readonly bendingModel:'koiter'|'hinge'|'none';
-  /** Live state. Read them; write through the methods. */
+  /** Live state. Read them; write through the methods. A tear that splits nodes adds nodes (nodeCount grows) and replaces
+   * these arrays with longer ones: read them again after a step rather than keeping them. */
   readonly positions:Float64Array;readonly velocities:Float64Array;readonly masses:Float64Array;
   readonly triangles:Uint32Array;readonly edges:Uint32Array;
   /** Force the supports put on pinned and prescribed nodes in the last step or static solve, N (zero elsewhere). */
@@ -272,43 +277,51 @@ export class Cloth {
 
   private readonly maxNewton:number;private readonly maxCg:number;private readonly cgTol:number;
   private readonly resTol:number;private readonly forceTol:number;
-  private readonly kind:Uint8Array;private readonly target:Float64Array;private readonly x0:Float64Array;private readonly xt:Float64Array;
-  private readonly vLast:Float64Array;private lastStep=0;
-  private readonly attBody:Int32Array;private readonly attLocal:Float64Array;private readonly attR:Float64Array;
+  private kind:Uint8Array;private target:Float64Array;private x0:Float64Array;private xt:Float64Array;
+  private vLast:Float64Array;private lastStep=0;
+  private attBody:Int32Array;private attLocal:Float64Array;private attR:Float64Array;
   /** Dead loads of the step (gravity, point forces, wind, pressure of the last iterate), and the user's point forces. */
-  private readonly fext:Float64Array;private readonly pointForce:Float64Array;private readonly follower:Float64Array;
+  private fext:Float64Array;private pointForce:Float64Array;private follower:Float64Array;
   private pressure=0;private windOn=false;private readonly wind=new Float64Array(5);
   // Membrane.
   private readonly triInv:Float64Array;private readonly triArea:Float64Array;private readonly triLin:Float64Array;
-  private readonly edgeRest:Float64Array;private readonly edgeK:Float64Array;private readonly edgeLin:Float64Array;
+  private edgeRest:Float64Array;private edgeK:Float64Array;private edgeLin:Float64Array;
   /** Orthotropic membrane: per triangle the stiffness in its rest axes [Q11, Q22, Q12, Q16, Q26, Q66] (engineering shear) and the
    * cosine and sine of the warp direction from its first axis. Empty for an isotropic membrane. */
   private readonly triQ:Float64Array;private readonly triWarp:Float64Array;
-  /** 1 for a torn triangle. */
-  private readonly torn:Uint8Array;private tornTotal=0;private lastConverged=true;private strengthWarp:number;private strengthWeft:number;
+  /** Tearing by splitting the mesh along its edges. Per side of each triangle (side s runs from corner s to corner s + 1): the
+   * side across it in the mesh as built (3 k' + s', or -1 on the boundary), and 1 once that edge is cut. The triangles stay;
+   * a node whose triangles a cut separates is duplicated, so the two sides of a tear move apart. */
+  private readonly sideNbr:Int32Array;private readonly cut:Uint8Array;private cutTotal=0;private cutLength=0;
+  private lastConverged=true;private strengthWarp:number;private strengthWeft:number;
+  /** Rest position of every node (a duplicate has its original's), the mass of fabric on it (a third of each triangle's rho A),
+   * the mass it carries besides (extraMass, setExtraMass), 1 for a node held when the cloth was built (bending walls) and 1 for
+   * a node on a cable. */
+  private restX:Float64Array;private fabricMass:Float64Array;private extraMass:Float64Array;private held:Uint8Array;private onCable:Uint8Array;
+  private readonly arealDensity:number;
   /** Cables: two node indices per bar, the rest length, k = E A / L0, and the linearisation (direction, k s / l). */
   private readonly barNodes:Uint32Array;private readonly barRest:Float64Array;private readonly barK:Float64Array;private readonly barLin:Float64Array;
-  private readonly hingeTris:Int32Array;
+  private hingeTris:Int32Array;
   // Bending.
-  private readonly hinge:Uint32Array;private readonly hingeRest:Float64Array;private readonly hingeNbr:Int32Array;private readonly hingeB:Float64Array;
-  private readonly hingeGrad:Float64Array;private readonly hingePhi:Float64Array;
+  private hinge:Uint32Array;private hingeRest:Float64Array;private hingeNbr:Int32Array;private hingeB:Float64Array;
+  private hingeGrad:Float64Array;private hingePhi:Float64Array;
   // Unknowns: 3 per node, then 6 per body.
   private size:number;private y:Float64Array;private G:Float64Array;private trial:Float64Array;
   private cgR:Float64Array;private cgZ:Float64Array;private cgP:Float64Array;private cgA:Float64Array;private cgE:Float64Array;
-  private readonly diag:Float64Array;private readonly pinv:Float64Array;private bodyPinv=new Float64Array(0);private bodyDiag=new Float64Array(0);
-  private readonly fabs:Float64Array;
+  private diag:Float64Array;private pinv:Float64Array;private bodyPinv=new Float64Array(0);private bodyDiag=new Float64Array(0);
+  private fabs:Float64Array;
   // Step parameters (dynamics, or the proximal step of a static solve).
   private ih2=0;private dragRate=0;private alpha=1;private energyStored=0;
   // Bodies and contacts.
   private readonly bodies:ClothBody[]=[];
   private readonly contactOffset:number;private readonly contactSkin:number;private readonly contactK:number|null;private readonly youngT:number;
-  private readonly cBody:Int32Array;private readonly cData:Float64Array;private readonly cLin:Float64Array;private readonly cKeep:Uint8Array;
+  private cBody:Int32Array;private cData:Float64Array;private cLin:Float64Array;private cKeep:Uint8Array;
   // Self-collision.
   private readonly selfOn:boolean;private readonly selfThickness:number;private readonly selfK:number|null;private readonly pairCap:number;
   private pairCount=0;private readonly pairNodes:Int32Array;private readonly pairW:Float64Array;private readonly pairN:Float64Array;private readonly pairOn:Uint8Array;
-  private readonly pairKeys:Float64Array;private readonly cellStart:Int32Array;private readonly cellNodes:Int32Array;private readonly cellMask:number;
-  private readonly nodeEdgeStart:Int32Array;private readonly nodeEdges:Int32Array;private readonly maxEdge:number;
-  private readonly detectAt:Float64Array;
+  private readonly pairKeys:Float64Array;private cellStart:Int32Array;private cellNodes:Int32Array;private cellMask:number;
+  private nodeEdgeStart:Int32Array;private nodeEdges:Int32Array;private maxEdge:number;
+  private detectAt:Float64Array;
   private readonly sn=new Float64Array(3);private readonly bary=new Float64Array(4);
 
   constructor(definition:ClothDefinition) {
@@ -344,6 +357,7 @@ export class Cloth {
     for(let i=0;i<3*T;i++){const v=definition.triangles[i];if(!Number.isInteger(v)||v<0||v>=n)fail(`triangles[${i}] is not a node.`);tri[i]=v;}
     // Rest geometry of the triangles, lumped masses.
     const masses=this.masses=new Float64Array(n),inv=this.triInv=new Float64Array(3*T),area=this.triArea=new Float64Array(T);
+    this.arealDensity=rho;this.restX=X;this.fabricMass=new Float64Array(n);this.extraMass=new Float64Array(n);
     let minHeight=Infinity;
     for(let k=0;k<T;k++){
       const a=3*tri[3*k],b=3*tri[3*k+1],cc=3*tri[3*k+2];
@@ -353,71 +367,27 @@ export class Cloth {
       if(!(A>1e-18)||!(h2>1e-9*l1))fail(`Triangle ${k} has no area in the rest shape.`);
       // Rows of Dm^-1 for Dm = [[l1, d], [0, h2]]: the gradients of the shape functions of b and c.
       inv[3*k]=1/l1;inv[3*k+1]=-d/(l1*h2);inv[3*k+2]=1/h2;area[k]=A;
-      const share=rho*A/3;masses[a/3]+=share;masses[b/3]+=share;masses[cc/3]+=share;
+      const share=rho*A/3,fm=this.fabricMass;fm[a/3]+=share;fm[b/3]+=share;fm[cc/3]+=share;
       const l2=Math.hypot(vx,vy,vz),l3=Math.hypot(vx-ux,vy-uy,vz-uz);minHeight=Math.min(minHeight,2*A/Math.max(l1,l2,l3));
     }
-    if(definition.extraMass){if(definition.extraMass.length!==n)fail('extraMass needs one value per node.');for(let i=0;i<n;i++)masses[i]+=num(definition.extraMass[i],'extraMass',0,1e9);}
-    for(let i=0;i<n;i++)if(!(masses[i]>0))fail(`Node ${i} belongs to no triangle.`);
-    // Edges: each with the triangle that runs along it (A) and the one that runs against it (B).
-    const edgeOf=new Map<number,number>(),ea:number[]=[],eb:number[]=[],eA:number[]=[],eB:number[]=[],eoA:number[]=[],eoB:number[]=[];
-    const triEdge=new Int32Array(3*T);
-    for(let k=0;k<T;k++)for(let s=0;s<3;s++){
-      const i=tri[3*k+s],j=tri[3*k+(s+1)%3],o=tri[3*k+(s+2)%3],key=Math.min(i,j)*n+Math.max(i,j);
-      let e=edgeOf.get(key);
-      if(e===undefined){e=ea.length;edgeOf.set(key,e);ea.push(i);eb.push(j);eA.push(k);eB.push(-1);eoA.push(o);eoB.push(-1);}
-      else{
-        if(eB[e]!==-1)fail(`More than two triangles share the edge ${Math.min(i,j)}-${Math.max(i,j)}.`);
-        if(ea[e]!==j||eb[e]!==i)fail(`Triangles ${eA[e]} and ${k} are not consistently oriented.`);
-        eB[e]=k;eoB[e]=o;
-      }
-      triEdge[3*k+s]=e;
-    }
-    const Ecount=this.edgeCount=ea.length,edges=this.edges=new Uint32Array(2*Ecount);
-    this.edgeRest=new Float64Array(Ecount);this.edgeK=new Float64Array(Ecount);this.edgeLin=new Float64Array(4*Ecount);
-    let maxEdge=0;
-    for(let e=0;e<Ecount;e++){
-      edges[2*e]=ea[e];edges[2*e+1]=eb[e];
-      const L=Math.hypot(X[3*ea[e]]-X[3*eb[e]],X[3*ea[e]+1]-X[3*eb[e]+1],X[3*ea[e]+2]-X[3*eb[e]+2]);
-      this.edgeRest[e]=L;maxEdge=Math.max(maxEdge,L);
-      // Edge springs (comparison model): k = Y sum(A) / L^2 (Van Gelder), which gives the right modulus on an equilateral mesh and nu = 1/3 there.
-      this.edgeK[e]=Y*(area[eA[e]]+(eB[e]>=0?area[eB[e]]:0))/(L*L);
-    }
-    this.maxEdge=maxEdge;
-    // Hinges: interior edges, nodes [edge start, edge end, opposite in A, opposite in B].
-    const hingeOf=new Int32Array(Ecount).fill(-1);let H=0;
-    for(let e=0;e<Ecount;e++)if(eB[e]>=0)hingeOf[e]=H++;
-    if(this.bendingModel==='none'||!(this.bendingStiffness>0))H=0;
-    this.hingeCount=H;
-    const hingeTris=this.hingeTris=new Int32Array(2*H);
-    const hinge=this.hinge=new Uint32Array(4*H),hingeNbr=this.hingeNbr=new Int32Array(4*H).fill(-1),hingeB=this.hingeB=new Float64Array(5*H);
-    this.hingeRest=new Float64Array(H);this.hingeGrad=new Float64Array(12*H);this.hingePhi=new Float64Array(H);
-    if(H>0){
-      for(let e=0;e<Ecount;e++){const hh=hingeOf[e];if(hh<0)continue;hinge[4*hh]=ea[e];hinge[4*hh+1]=eb[e];hinge[4*hh+2]=eoA[e];hinge[4*hh+3]=eoB[e];hingeTris[2*hh]=eA[e];hingeTris[2*hh+1]=eB[e];}
-      // A triangle whose three nodes are held from the start is a wall: it stores no bending energy, and the angle of an
-      // edge between it and a free triangle counts twice in the free one (the wall is that triangle's mirror image). That
-      // is what makes a clamped edge second-order accurate; without it the clamp is too soft by a whole half cell.
-      const held=new Uint8Array(n),wall=new Uint8Array(T);
-      if(definition.pinned)for(const i of Array.from(definition.pinned))if(Number.isInteger(i)&&i>=0&&i<n)held[i]=1;
-      for(let k=0;k<T;k++)wall[k]=held[tri[3*k]]&held[tri[3*k+1]]&held[tri[3*k+2]];
-      const weight=(e:number,k:number)=>wall[eA[e]===k?eB[e]:eA[e]]?2:1;
+    if(definition.extraMass){if(definition.extraMass.length!==n)fail('extraMass needs one value per node.');for(let i=0;i<n;i++)this.extraMass[i]=num(definition.extraMass[i],'extraMass',0,1e9);}
+    for(let i=0;i<n;i++){masses[i]=this.fabricMass[i]+this.extraMass[i];if(!(masses[i]>0))fail(`Node ${i} belongs to no triangle.`);}
+    // A triangle whose three nodes are held from the start is a wall for bending (buildTopology).
+    this.held=new Uint8Array(n);
+    if(definition.pinned)for(const i of Array.from(definition.pinned))if(Number.isInteger(i)&&i>=0&&i<n)this.held[i]=1;
+    // Sides across each other in the mesh as built; nothing is cut yet.
+    this.cut=new Uint8Array(3*T);this.sideNbr=new Int32Array(3*T).fill(-1);
+    {
+      const sideOf=new Map<number,number>();
       for(let k=0;k<T;k++)for(let s=0;s<3;s++){
-        if(wall[k])continue;
-        const e=triEdge[3*k+s],he=hingeOf[e];if(he<0)continue;
-        const Le=this.edgeRest[e],we=weight(e,k);
-        if(this.bendingModel==='hinge'){hingeB[5*he]+=we*we*D*8/9*Le*Le/(area[eA[e]]+area[eB[e]])/2;continue;}
-        hingeB[5*he]+=we*we*D*Le*Le/(4*area[k]);
-        for(let q=1;q<3;q++){
-          const f=triEdge[3*k+(s+q)%3],hf=hingeOf[f];if(hf<0)continue;
-          const Lf=this.edgeRest[f];let dot=0;
-          for(let d=0;d<3;d++)dot+=(X[3*eb[e]+d]-X[3*ea[e]+d])*(X[3*eb[f]+d]-X[3*ea[f]+d]);
-          const cos=dot/(Le*Lf);
-          // Slots 0, 1 are the other edges of triangle A, slots 2, 3 those of triangle B.
-          const slot=(eA[e]===k?0:2)+q-1;
-          hingeNbr[4*he+slot]=hf;hingeB[5*he+1+slot]=we*weight(f,k)*D*Le*Lf/(4*area[k])*(nu+(1-nu)*cos*cos);
-        }
+        const i=tri[3*k+s],j=tri[3*k+(s+1)%3],key=Math.min(i,j)*n+Math.max(i,j),other=sideOf.get(key);
+        if(other===undefined)sideOf.set(key,3*k+s);else{this.sideNbr[3*k+s]=other;this.sideNbr[other]=3*k+s;}
       }
-      for(let hh=0;hh<H;hh++)this.hingeRest[hh]=this.dihedral(X,hh,false);
     }
+    this.edgeCount=0;this.edges=new Uint32Array(0);this.edgeRest=this.edgeK=this.edgeLin=new Float64Array(0);this.maxEdge=0;
+    this.hingeCount=0;this.hingeTris=new Int32Array(0);this.hinge=new Uint32Array(0);this.hingeNbr=new Int32Array(0);
+    this.hingeB=this.hingeRest=this.hingeGrad=this.hingePhi=new Float64Array(0);
+    this.buildTopology();
     this.triLin=new Float64Array(9*T);
     // Orthotropic membrane: the plane-stress stiffness in material axes, turned into each triangle's rest axes.
     const ortho=m.orthotropic;
@@ -446,7 +416,6 @@ export class Cloth {
         this.triWarp[2*k]=c;this.triWarp[2*k+1]=sn;
       }
     }else{this.triQ=new Float64Array(0);this.triWarp=new Float64Array(0);}
-    this.torn=new Uint8Array(T);
     const st=m.strength;
     this.strengthWarp=st?num(st.warp,'strength.warp',1e-9,1e15):Infinity;this.strengthWeft=st?(st.weft===undefined?this.strengthWarp:num(st.weft,'strength.weft',1e-9,1e15)):Infinity;
     // Cables.
@@ -461,6 +430,7 @@ export class Cloth {
       }
     }
     this.barNodes=Uint32Array.from(bars);this.barRest=Float64Array.from(barRest);this.barK=Float64Array.from(barK);this.barLin=new Float64Array(4*barRest.length);
+    this.onCable=new Uint8Array(n);for(const i of bars)this.onCable[i]=1;
     this.kind=new Uint8Array(n);this.target=new Float64Array(3*n);this.x0=new Float64Array(3*n);this.xt=new Float64Array(3*n);this.vLast=new Float64Array(3*n);
     this.attBody=new Int32Array(n).fill(-1);this.attLocal=new Float64Array(3*n);this.attR=new Float64Array(3*n);
     this.fext=new Float64Array(3*n);this.pointForce=new Float64Array(3*n);this.follower=new Float64Array(3*n);this.reactions=new Float64Array(3*n);
@@ -481,21 +451,343 @@ export class Cloth {
     this.pairNodes=new Int32Array(4*this.pairCap);this.pairW=new Float64Array(4*this.pairCap);this.pairN=new Float64Array(3*this.pairCap);this.pairOn=new Uint8Array(this.pairCap);
     let keys=1;while(keys<4*this.pairCap)keys*=2;
     this.pairKeys=new Float64Array(sc?keys:0);
-    let cells=1;while(cells<2*n)cells*=2;
-    this.cellMask=cells-1;this.cellStart=new Int32Array(sc?cells+1:0);this.cellNodes=new Int32Array(sc?n:0);this.detectAt=new Float64Array(sc?3*n:0);
-    this.nodeEdgeStart=new Int32Array(sc?n+1:0);this.nodeEdges=new Int32Array(sc?2*Ecount:0);
-    if(sc){
-      const s=this.nodeEdgeStart;
-      for(let e=0;e<Ecount;e++){s[ea[e]+1]++;s[eb[e]+1]++;}
-      for(let i=0;i<n;i++)s[i+1]+=s[i];
-      const fill=new Int32Array(n);
-      for(let e=0;e<Ecount;e++){this.nodeEdges[s[ea[e]]+fill[ea[e]]++]=e;this.nodeEdges[s[eb[e]]+fill[eb[e]]++]=e;}
-    }
+    this.cellMask=0;this.cellStart=new Int32Array(0);this.cellNodes=new Int32Array(0);this.detectAt=new Float64Array(0);
+    this.nodeEdgeStart=new Int32Array(0);this.nodeEdges=new Int32Array(0);
+    this.buildSelfIndex();
     this.x0.set(x);
   }
 
   /** Total mass, kg. */
   mass():number {let s=0;for(let i=0;i<this.nodeCount;i++)s+=this.masses[i];return s;}
+  /** Mass a node carries besides the fabric (a load that has mass, such as snow), kg. It moves with the node and adds to its
+   * inertia and its weight; where a tear splits the node, the copies share it in proportion to their fabric. */
+  setExtraMass(node:number,kg:number):void {const i=this.node(node);this.extraMass[i]=num(kg,'extraMass',0,1e9);this.masses[i]=this.fabricMass[i]+this.extraMass[i];}
+  extraMassOf(node:number):number {return this.extraMass[this.node(node)];}
+
+  // ---------------------------------------------------------------------------------------------
+  // Topology: edges, hinges and the self-collision index, rebuilt when a tear splits the mesh.
+  // ---------------------------------------------------------------------------------------------
+  /** Edges (each with the triangle that runs along it, A, and the one against it, B), the edge springs, the hinges and their
+   * bending coefficients, from the present triangles. A cut side is an edge of its own: no spring or hinge joins it to the
+   * triangle across the tear, even where both still share its nodes. */
+  private buildTopology():void {
+    const n=this.nodeCount,T=this.triangleCount,tri=this.triangles,X=this.restX,area=this.triArea,cut=this.cut;
+    const self=this as Mutable<Cloth>,Y=this.membraneStiffness,D=this.bendingStiffness,nu=this.poissonRatio;
+    const edgeOf=new Map<number,number>(),ea:number[]=[],eb:number[]=[],eA:number[]=[],eB:number[]=[],eoA:number[]=[],eoB:number[]=[];
+    const triEdge=new Int32Array(3*T);
+    for(let k=0;k<T;k++)for(let s=0;s<3;s++){
+      const i=tri[3*k+s],j=tri[3*k+(s+1)%3],o=tri[3*k+(s+2)%3],key=Math.min(i,j)*n+Math.max(i,j),open=cut[3*k+s]===1;
+      let e=open?undefined:edgeOf.get(key);
+      if(e===undefined){e=ea.length;if(!open)edgeOf.set(key,e);ea.push(i);eb.push(j);eA.push(k);eB.push(-1);eoA.push(o);eoB.push(-1);}
+      else{
+        if(eB[e]!==-1)fail(`More than two triangles share the edge ${Math.min(i,j)}-${Math.max(i,j)}.`);
+        if(ea[e]!==j||eb[e]!==i)fail(`Triangles ${eA[e]} and ${k} are not consistently oriented.`);
+        eB[e]=k;eoB[e]=o;
+      }
+      triEdge[3*k+s]=e;
+    }
+    const Ecount=self.edgeCount=ea.length,edges=self.edges=new Uint32Array(2*Ecount);
+    this.edgeRest=new Float64Array(Ecount);this.edgeK=new Float64Array(Ecount);this.edgeLin=new Float64Array(4*Ecount);
+    let maxEdge=0;
+    for(let e=0;e<Ecount;e++){
+      edges[2*e]=ea[e];edges[2*e+1]=eb[e];
+      const L=Math.hypot(X[3*ea[e]]-X[3*eb[e]],X[3*ea[e]+1]-X[3*eb[e]+1],X[3*ea[e]+2]-X[3*eb[e]+2]);
+      this.edgeRest[e]=L;maxEdge=Math.max(maxEdge,L);
+      // Edge springs (comparison model): k = Y sum(A) / L^2 (Van Gelder), which gives the right modulus on an equilateral mesh and nu = 1/3 there.
+      this.edgeK[e]=Y*(area[eA[e]]+(eB[e]>=0?area[eB[e]]:0))/(L*L);
+    }
+    this.maxEdge=maxEdge;
+    // Hinges: interior edges, nodes [edge start, edge end, opposite in A, opposite in B].
+    const hingeOf=new Int32Array(Ecount).fill(-1);let H=0;
+    for(let e=0;e<Ecount;e++)if(eB[e]>=0)hingeOf[e]=H++;
+    if(this.bendingModel==='none'||!(D>0))H=0;
+    self.hingeCount=H;
+    const hingeTris=this.hingeTris=new Int32Array(2*H);
+    const hinge=this.hinge=new Uint32Array(4*H),hingeNbr=this.hingeNbr=new Int32Array(4*H).fill(-1),hingeB=this.hingeB=new Float64Array(5*H);
+    this.hingeRest=new Float64Array(H);this.hingeGrad=new Float64Array(12*H);this.hingePhi=new Float64Array(H);
+    if(H===0)return;
+    for(let e=0;e<Ecount;e++){const hh=hingeOf[e];if(hh<0)continue;hinge[4*hh]=ea[e];hinge[4*hh+1]=eb[e];hinge[4*hh+2]=eoA[e];hinge[4*hh+3]=eoB[e];hingeTris[2*hh]=eA[e];hingeTris[2*hh+1]=eB[e];}
+    // A triangle whose three nodes are held from the start is a wall: it stores no bending energy, and the angle of an
+    // edge between it and a free triangle counts twice in the free one (the wall is that triangle's mirror image). That
+    // is what makes a clamped edge second-order accurate; without it the clamp is too soft by a whole half cell.
+    const held=this.held,wall=new Uint8Array(T);
+    for(let k=0;k<T;k++)wall[k]=held[tri[3*k]]&held[tri[3*k+1]]&held[tri[3*k+2]];
+    const weight=(e:number,k:number)=>wall[eA[e]===k?eB[e]:eA[e]]?2:1;
+    for(let k=0;k<T;k++)for(let s=0;s<3;s++){
+      if(wall[k])continue;
+      const e=triEdge[3*k+s],he=hingeOf[e];if(he<0)continue;
+      const Le=this.edgeRest[e],we=weight(e,k);
+      if(this.bendingModel==='hinge'){hingeB[5*he]+=we*we*D*8/9*Le*Le/(area[eA[e]]+area[eB[e]])/2;continue;}
+      hingeB[5*he]+=we*we*D*Le*Le/(4*area[k]);
+      for(let q=1;q<3;q++){
+        const f=triEdge[3*k+(s+q)%3],hf=hingeOf[f];if(hf<0)continue;
+        const Lf=this.edgeRest[f];let dot=0;
+        for(let d=0;d<3;d++)dot+=(X[3*eb[e]+d]-X[3*ea[e]+d])*(X[3*eb[f]+d]-X[3*ea[f]+d]);
+        const cos=dot/(Le*Lf);
+        // Slots 0, 1 are the other edges of triangle A, slots 2, 3 those of triangle B.
+        const slot=(eA[e]===k?0:2)+q-1;
+        hingeNbr[4*he+slot]=hf;hingeB[5*he+1+slot]=we*weight(f,k)*D*Le*Lf/(4*area[k])*(nu+(1-nu)*cos*cos);
+      }
+    }
+    for(let hh=0;hh<H;hh++)this.hingeRest[hh]=this.dihedral(X,hh,false);
+  }
+  /** The self-collision grid and the edges at each node (nothing without self-collision). */
+  private buildSelfIndex():void {
+    if(!this.selfOn)return;
+    const n=this.nodeCount,E=this.edgeCount,edges=this.edges;
+    let cells=1;while(cells<2*n)cells*=2;
+    this.cellMask=cells-1;this.cellStart=new Int32Array(cells+1);this.cellNodes=new Int32Array(n);this.detectAt=new Float64Array(3*n);
+    const s=this.nodeEdgeStart=new Int32Array(n+1);this.nodeEdges=new Int32Array(2*E);
+    for(let e=0;e<E;e++){s[edges[2*e]+1]++;s[edges[2*e+1]+1]++;}
+    for(let i=0;i<n;i++)s[i+1]+=s[i];
+    const fill=new Int32Array(n);
+    for(let e=0;e<E;e++){const a=edges[2*e],b=edges[2*e+1];this.nodeEdges[s[a]+fill[a]++]=e;this.nodeEdges[s[b]+fill[b]++]=e;}
+  }
+  /** Room for `add` more nodes: every per-node array grows (the new entries are filled by the caller). */
+  private growNodes(add:number):void {
+    const n=this.nodeCount,m=n+add,self=this as Mutable<Cloth>;
+    const f=(a:Float64Array,per:number)=>{const b=new Float64Array(per*m);b.set(a.subarray(0,per*n));return b;};
+    const u8=(a:Uint8Array,per:number)=>{const b=new Uint8Array(per*m);b.set(a.subarray(0,per*n));return b;};
+    const i32=(a:Int32Array,per:number,fillValue:number)=>{const b=new Int32Array(per*m).fill(fillValue);b.set(a.subarray(0,per*n));return b;};
+    self.positions=f(this.positions,3);self.velocities=f(this.velocities,3);self.masses=f(this.masses,1);self.reactions=f(this.reactions,3);
+    this.restX=f(this.restX,3);this.fabricMass=f(this.fabricMass,1);this.extraMass=f(this.extraMass,1);this.held=u8(this.held,1);this.onCable=u8(this.onCable,1);
+    this.kind=u8(this.kind,1);this.target=f(this.target,3);this.x0=f(this.x0,3);this.xt=f(this.xt,3);this.vLast=f(this.vLast,3);
+    this.attBody=i32(this.attBody,1,-1);this.attLocal=f(this.attLocal,3);this.attR=f(this.attR,3);
+    this.fext=f(this.fext,3);this.pointForce=f(this.pointForce,3);this.follower=f(this.follower,3);
+    this.diag=new Float64Array(6*m);this.pinv=new Float64Array(9*m);this.fabs=new Float64Array(m);
+    this.cBody=i32(this.cBody,SLOTS,-1);this.cData=f(this.cData,14*SLOTS);this.cLin=f(this.cLin,12*SLOTS);this.cKeep=u8(this.cKeep,SLOTS);
+    // The solver's vectors: 3 per node, then 6 per body (set afresh at the start of every step).
+    const size=this.size=3*m+6*this.bodies.length;
+    this.y=new Float64Array(size);this.y.set(this.positions);
+    this.G=new Float64Array(size);this.trial=new Float64Array(size);this.cgR=new Float64Array(size);this.cgZ=new Float64Array(size);
+    this.cgP=new Float64Array(size);this.cgA=new Float64Array(size);this.cgE=new Float64Array(size);
+    self.nodeCount=m;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Tearing.
+  // ---------------------------------------------------------------------------------------------
+  /** Edges cut so far. */
+  get cutCount():number {return this.cutTotal;}
+  /** Total rest length of the cut edges, m. */
+  get tearLength():number {return this.cutLength;}
+  /** 1 per cut side of each triangle (side s of triangle k runs from its corner s to corner s + 1; live, read only). */
+  get cutMask():Uint8Array {return this.cut;}
+  /** 1 for a node that a tear does not split: held (pinned or attached) or on a cable. The fabric on both sides of a tear
+   * that reaches it stays fastened there, as fabric stays clamped at a corner plate and hemmed round an edge cable. */
+  private anchored(i:number):boolean {return this.kind[i]!==FREE||this.onCable[i]===1;}
+  /**
+   * How close an edge is to tearing, from the stress of one of its triangles (`traction` false), or the stress across it
+   * (true: n . S . n, N/m). A woven fabric tears by breaking yarns: an edge opens when every yarn family that crosses it
+   * has reached its strength. Each family f crosses it in the proportion c_f = (n . d_f)^2 and the index is the weighted
+   * harmonic mean 1 / sum c_f strength_f / sigma_f: an edge across the warp opens when the warp reaches its strength, a
+   * bias edge only when both families have (a tear runs along the weave, as cracks in coated fabric do). Isotropic:
+   * n . S . n / strength.
+   */
+  private sideIndex(k:number,s:number,S:Float64Array,traction=false):number {
+    const inv=this.triInv,i0=inv[3*k],i1=inv[3*k+1],i2=inv[3*k+2],l1=1/i0,h2=1/i2,d=-i1*l1*h2;
+    // Corners in the rest axes: (0, 0), (l1, 0), (d, h2).
+    const px=s===0?0:s===1?l1:d,py=s===2?h2:0,qx=s===0?l1:s===1?d:0,qy=s===1?h2:0;
+    let tx=qx-px,ty=qy-py;const l=Math.hypot(tx,ty);tx/=l;ty/=l;
+    const nx=-ty,ny=tx,s11=S[3*k],s22=S[3*k+1],s12=S[3*k+2],normal=nx*nx*s11+ny*ny*s22+2*nx*ny*s12;
+    if(traction)return normal;
+    if(this.triWarp.length){
+      const c=this.triWarp[2*k],sn=this.triWarp[2*k+1];
+      const warp=s11*c*c+s22*sn*sn+2*s12*sn*c,weft=s11*sn*sn+s22*c*c-2*s12*sn*c,dw=nx*c+ny*sn,df=-nx*sn+ny*c;
+      let sum=0;
+      if(dw*dw>1e-12){if(!(warp>0))return 0;sum+=dw*dw*this.strengthWarp/warp;}
+      if(df*df>1e-12){if(!(weft>0))return 0;sum+=df*df*this.strengthWeft/weft;}
+      return sum>0?1/sum:0;
+    }
+    return Math.max(0,normal)/this.strengthWarp;
+  }
+  private tearStress=new Float64Array(0);
+  /** The membrane force triangle k puts on its corner q in the present shape, N (into out[0..2]). */
+  private cornerForce(k:number,q:number,out:Float64Array):void {
+    const x=this.positions,tri=this.triangles,inv=this.triInv,a=3*tri[3*k],b=3*tri[3*k+1],c=3*tri[3*k+2],i0=inv[3*k],i1=inv[3*k+1],i2=inv[3*k+2],A=this.triArea[k];
+    const ux=x[b]-x[a],uy=x[b+1]-x[a+1],uz=x[b+2]-x[a+2],vx=x[c]-x[a],vy=x[c+1]-x[a+1],vz=x[c+2]-x[a+2];
+    const f1x=ux*i0,f1y=uy*i0,f1z=uz*i0,f2x=ux*i1+vx*i2,f2y=uy*i1+vy*i2,f2z=uz*i1+vz*i2;
+    const r=this.triangleStress(k,this.scratch6),s11=r[0],s22=r[1],s12=r[2];
+    const p1x=f1x*s11+f2x*s12,p1y=f1y*s11+f2y*s12,p1z=f1z*s11+f2z*s12,p2x=f1x*s12+f2x*s22,p2y=f1y*s12+f2y*s22,p2z=f1z*s12+f2z*s22;
+    // The energy gradient at b is A P g_b, at c A P g_c, at a minus their sum; the force is its negative.
+    const bx=A*(p1x*i0+p2x*i1),by=A*(p1y*i0+p2y*i1),bz=A*(p1z*i0+p2z*i1),cx=A*p2x*i2,cy=A*p2y*i2,cz=A*p2z*i2;
+    if(q===0){out[0]=bx+cx;out[1]=by+cy;out[2]=bz+cz;}else if(q===1){out[0]=-bx;out[1]=-by;out[2]=-bz;}else{out[0]=-cx;out[1]=-cy;out[2]=-cz;}
+  }
+  /**
+   * How close each edge ahead of the crack tip v is to tearing, from the force that holds v together across it: the
+   * triangles round v form a chain from one face of the cut to the other; an edge between two of them divides the chain,
+   * and half the difference of the forces the two parts put on v, along the edge's normal, is the force across the line
+   * the tear would follow (the cut edge behind and this one). Over half their rest lengths it is a traction,
+   * N/m. For a uniform stress it equals n . S . n; at a tip it keeps the concentration a constant-strain triangle averages
+   * away (the nodal force of virtual crack closure). Writes the traction per edge (keyed by the lower of its two side
+   * numbers) into `out`.
+   */
+  private tipIndex(v:number,out:Map<number,number>):void {
+    const T=this.triangleCount,tri=this.triangles,nbr=this.sideNbr,cut=this.cut,x=this.positions,X=this.restX;
+    // The cut side at v and the chain of triangles from it round v to the other face of the cut.
+    let start=-1;
+    for(let o=0;o<3*T&&start<0;o++){if(!cut[o])continue;const k=(o/3)|0,s=o-3*k;if(tri[o]===v||tri[3*k+(s+1)%3]===v)start=o;}
+    if(start<0)return;
+    const chain:number[]=[],exits:number[]=[];
+    let entry=start;
+    for(let guard=0;guard<64;guard++){
+      const k=(entry/3)|0,q=tri[3*k]===v?0:tri[3*k+1]===v?1:2,sides=[3*k+q,3*k+(q+2)%3],exit=sides[0]===entry?sides[1]:sides[0];
+      chain.push(k);
+      if(cut[exit])break;
+      const m=nbr[exit];if(m<0)return;
+      exits.push(exit);entry=m;
+    }
+    if(chain.length<2)return;
+    const f=new Float64Array(3*chain.length),tmp=new Float64Array(3),total=[0,0,0];
+    chain.forEach((k,i)=>{const q=tri[3*k]===v?0:tri[3*k+1]===v?1:2;this.cornerForce(k,q,tmp);for(let d=0;d<3;d++){f[3*i+d]=tmp[d];total[d]+=tmp[d];}});
+    const cutK=(start/3)|0,cutS=start-3*cutK,cw=3*tri[cutK*3+(cutS+(tri[start]===v?1:0))%3];
+    const behind=Math.hypot(X[cw]-X[3*v],X[cw+1]-X[3*v+1],X[cw+2]-X[3*v+2]);
+    const F1=[0,0,0];
+    for(let i=0;i<exits.length;i++){
+      for(let d=0;d<3;d++)F1[d]+=f[3*i+d];
+      const o=exits[i],k=chain[i],ks=(o/3)|0,s=o-3*ks,w=tri[ks*3+s]===v?tri[ks*3+(s+1)%3]:tri[ks*3+s];
+      // The edge's normal in the plane, toward the first part of the chain (the triangle k beside the edge), now and at rest.
+      const normal=(P:Float64Array,out3:number[])=>{
+        const ex=P[3*w]-P[3*v],ey=P[3*w+1]-P[3*v+1],ez=P[3*w+2]-P[3*v+2],el=Math.hypot(ex,ey,ez)||1e-300;
+        let gx=-3*P[3*v],gy=-3*P[3*v+1],gz=-3*P[3*v+2];for(let p=0;p<3;p++){const n=3*tri[3*k+p];gx+=P[n];gy+=P[n+1];gz+=P[n+2];}
+        const along=(gx*ex+gy*ey+gz*ez)/el;gx-=along*ex/el;gy-=along*ey/el;gz-=along*ez/el;const gl=Math.hypot(gx,gy,gz)||1e-300;
+        out3[0]=gx/gl;out3[1]=gy/gl;out3[2]=gz/gl;return el;
+      };
+      const n=[0,0,0],nr=[0,0,0];normal(x,n);const ahead=normal(X,nr);
+      // F1 - F2 = 2 F1 - total.
+      const t=.5*((2*F1[0]-total[0])*n[0]+(2*F1[1]-total[1])*n[1]+(2*F1[2]-total[2])*n[2]);
+      if(!(t>0))continue;
+      const key=Math.min(o,nbr[o]),traction=t/(.5*(ahead+behind));
+      out.set(key,Math.max(out.get(key)??0,traction));
+    }
+  }
+  /**
+   * Cuts the edges whose yarns reached their strength after a converged step, at most one edge at each node per step, the
+   * most stressed first: a tear runs one edge per crack tip per step and the solve that follows carries the load around
+   * it. Returns how many edges were cut.
+   */
+  private tear():number {
+    if(!(this.strengthWarp<Infinity))return 0;
+    const T=this.triangleCount,tri=this.triangles,nbr=this.sideNbr,cut=this.cut;
+    if(this.tearStress.length!==3*T)this.tearStress=new Float64Array(3*T);
+    const S=this.tearStress,r=this.scratch6;
+    for(let k=0;k<T;k++){this.triangleStress(k,r);S[3*k]=r[0];S[3*k+1]=r[1];S[3*k+2]=r[2];}
+    // Crack tips: the ends of a tear, nodes that a cut edge reaches but does not separate (both sides of the cut still
+    // share them). An edge at a tip extends that tear (growth); any other starts a new one (nucleation). The flanks of a
+    // tear (split nodes) are free edges and start nothing of their own, and a tear that reaches an anchored node (a cable,
+    // a corner plate) stops there.
+    const torn=new Set<number>(),next=(o:number)=>o-o%3+(o%3+1)%3;
+    for(let o=0;o<3*T;o++){
+      if(!cut[o])continue;
+      const m=nbr[o];
+      if(tri[o]===tri[next(m)]&&!this.anchored(tri[o]))torn.add(tri[o]);
+      if(tri[next(o)]===tri[m]&&!this.anchored(tri[m]))torn.add(tri[m]);
+    }
+    // At a tip the stress is singular and a constant-strain triangle averages it away; the force that holds the tip node
+    // together across an edge ahead does not (tipIndex). There the yarn stresses of the triangles are scaled by the ratio
+    // of that traction to theirs.
+    const atTip=new Map<number,number>();
+    for(const v of torn)this.tipIndex(v,atTip);
+    const found:number[]=[],score:number[]=[];
+    for(let o=0;o<3*T;o++){
+      const m=nbr[o];if(m<o||cut[o])continue;
+      const k=(o/3)|0,km=(m/3)|0;let u=Math.max(this.sideIndex(k,o-3*k,S),this.sideIndex(km,m-3*km,S));
+      const tip=atTip.get(o);
+      if(tip!==undefined){const t=Math.max(this.sideIndex(k,o-3*k,S,true),this.sideIndex(km,m-3*km,S,true));if(t>0&&tip>t)u*=tip/t;}
+      if(u>=1){found.push(o);score.push(u);}
+    }
+    if(found.length===0)return 0;
+    const order=found.map((_,i)=>i).sort((a,b)=>score[b]-score[a]||found[a]-found[b]);
+    const used=new Set<number>(),chosen:number[]=[];let start=-1;
+    for(const i of order){
+      const o=found[i],k=(o/3)|0,s=o-3*k,a=tri[3*k+s],b=tri[3*k+(s+1)%3];
+      if(used.has(a)||used.has(b))continue;
+      if(!torn.has(a)&&!torn.has(b)){if(start<0)start=o;continue;}
+      used.add(a);used.add(b);chosen.push(o);
+    }
+    // A new tear starts only where none is running: a running tear unloads the fabric round it faster than the load rises,
+    // and a model without scatter in its strength would otherwise start one at every equally stressed edge at once. One
+    // new tear per step, at the most stressed edge.
+    if(chosen.length===0&&start>=0){const k=(start/3)|0,s=start-3*k;used.add(tri[3*k+s]);used.add(tri[3*k+(s+1)%3]);chosen.push(start);}
+    for(const o of chosen)this.cutSide(o);
+    this.splitNodes(used);
+    return chosen.length;
+  }
+  private cutSide(o:number):void {
+    const m=this.sideNbr[o],k=(o/3)|0,s=o-3*k,X=this.restX,a=3*this.triangles[3*k+s],b=3*this.triangles[3*k+(s+1)%3];
+    this.cut[o]=1;this.cut[m]=1;this.cutTotal++;
+    this.cutLength+=Math.hypot(X[b]-X[a],X[b+1]-X[a+1],X[b+2]-X[a+2]);
+  }
+  /**
+   * Splits each of `nodes` whose triangles the cuts have separated: the triangles round it that still join across uncut
+   * edges form groups; the largest keeps the node, every other group gets a new node at the same place with the same
+   * velocity, the fabric mass of its own triangles and its share of the node's extra mass and point force. Mass and
+   * momentum are conserved; no triangle is removed.
+   */
+  private splitNodes(nodes:Iterable<number>):void {
+    const tri=this.triangles,T=this.triangleCount,nbr=this.sideNbr,cut=this.cut,moves:{node:number;corners:number[]}[]=[];
+    for(const v of nodes){
+      if(this.anchored(v))continue;
+      const corners:number[]=[];
+      for(let c=0;c<3*T;c++)if(tri[c]===v)corners.push(c);
+      const parent=corners.map((_,i)=>i),find=(i:number):number=>{while(parent[i]!==i){parent[i]=parent[parent[i]];i=parent[i];}return i;};
+      const local=new Map<number,number>();corners.forEach((c,i)=>local.set(c,i));
+      for(let i=0;i<corners.length;i++){
+        const c=corners[i],k=(c/3)|0,q=c-3*k;
+        // The two sides of triangle k at its corner q: q -> q + 1 and q + 2 -> q.
+        for(const side of [3*k+q,3*k+(q+2)%3]){
+          if(cut[side])continue;
+          const m=nbr[side];if(m<0)continue;
+          const km=(m/3)|0;let other=-1;
+          for(let p=0;p<3;p++)if(tri[3*km+p]===v){other=local.get(3*km+p)!;break;}
+          if(other>=0)parent[find(i)]=find(other);
+        }
+      }
+      const groups=new Map<number,number[]>();
+      for(let i=0;i<corners.length;i++){const g=find(i),list=groups.get(g);if(list)list.push(corners[i]);else groups.set(g,[corners[i]]);}
+      if(groups.size<2)continue;
+      const list=[...groups.values()].sort((a,b)=>b.length-a.length||a[0]-b[0]);
+      for(let g=1;g<list.length;g++)moves.push({node:v,corners:list[g]});
+    }
+    if(moves.length===0)return;
+    let next=this.nodeCount;this.growNodes(moves.length);
+    const rho=this.arealDensity,area=this.triArea;
+    for(const {node:v,corners} of moves){
+      const j=next++;let fm=0;
+      for(const c of corners){tri[c]=j;fm+=rho*area[(c/3)|0]/3;}
+      const share=fm/this.fabricMass[v];
+      for(let k=0;k<3;k++){
+        const a=3*v+k,b=3*j+k;
+        this.positions[b]=this.positions[a];this.velocities[b]=this.velocities[a];this.restX[b]=this.restX[a];
+        this.x0[b]=this.x0[a];this.xt[b]=this.xt[a];this.vLast[b]=this.vLast[a];this.target[b]=this.target[a];this.y[b]=this.y[a];
+        this.pointForce[b]=this.pointForce[a]*share;this.pointForce[a]-=this.pointForce[b];
+      }
+      for(let s=0;s<SLOTS;s++){
+        this.cBody[SLOTS*j+s]=this.cBody[SLOTS*v+s];this.cKeep[SLOTS*j+s]=this.cKeep[SLOTS*v+s];
+        for(let q=0;q<14;q++)this.cData[14*(SLOTS*j+s)+q]=this.cData[14*(SLOTS*v+s)+q];
+        for(let q=0;q<12;q++)this.cLin[12*(SLOTS*j+s)+q]=this.cLin[12*(SLOTS*v+s)+q];
+      }
+      const extra=this.extraMass[v]*share;
+      this.fabricMass[j]=fm;this.fabricMass[v]-=fm;this.extraMass[j]=extra;this.extraMass[v]-=extra;
+      this.masses[j]=this.fabricMass[j]+this.extraMass[j];this.masses[v]=this.fabricMass[v]+this.extraMass[v];
+    }
+    this.buildTopology();this.buildSelfIndex();
+  }
+  /**
+   * Cut the edge between two nodes now, as a defect (a slit) or a cut made on purpose; the nodes it separates split at
+   * once. The edge must be inside the cloth (two triangles share it). Returns false when it was already cut.
+   */
+  cutEdge(nodeA:number,nodeB:number):boolean {
+    const a=this.node(nodeA),b=this.node(nodeB),tri=this.triangles;
+    for(let o=0;o<3*this.triangleCount;o++){
+      const k=(o/3)|0,s=o-3*k,i=tri[o],j=tri[3*k+(s+1)%3];
+      if(!((i===a&&j===b)||(i===b&&j===a)))continue;
+      if(this.sideNbr[o]<0)continue;
+      if(this.cut[o])return false;
+      this.cutSide(o);this.splitNodes([a,b]);return true;
+    }
+    return fail(`No edge inside the cloth joins nodes ${a} and ${b}.`);
+  }
 
   // ---------------------------------------------------------------------------------------------
   // Supports and loads.
@@ -617,7 +909,6 @@ export class Cloth {
     let e11=-.5,e22=-.5,e12=0;
     for(let d=0;d<3;d++){const u=x[b+d]-x[a+d],v=x[c+d]-x[a+d],f1=u*i0,f2=u*i1+v*i2;e11+=.5*f1*f1;e22+=.5*f2*f2;e12+=.5*f1*f2;}
     out[3]=e11;out[4]=e22;out[5]=e12;
-    if(this.torn[k]){out[0]=out[1]=out[2]=0;return out;}
     if(this.triQ.length){const Q=this.triQ,o=6*k,g=2*e12;out[0]=Q[o]*e11+Q[o+2]*e22+Q[o+3]*g;out[1]=Q[o+2]*e11+Q[o+1]*e22+Q[o+4]*g;out[2]=Q[o+3]*e11+Q[o+4]*e22+Q[o+5]*g;return out;}
     const nu=this.poissonRatio,Yv=this.membraneStiffness/(1-nu*nu);
     out[0]=Yv*(e11+nu*e22);out[1]=Yv*(e22+nu*e11);out[2]=Yv*(1-nu)*e12;return out;
@@ -655,9 +946,8 @@ export class Cloth {
       }
       return energy;
     }
-    const tri=this.triangles,inv=this.triInv,area=this.triArea,lin=this.triLin,nu=this.poissonRatio,Yv=this.membraneStiffness/(1-nu*nu),mu2=Yv*(1-nu),Q=this.triQ,ortho=Q.length>0,torn=this.torn;
+    const tri=this.triangles,inv=this.triInv,area=this.triArea,lin=this.triLin,nu=this.poissonRatio,Yv=this.membraneStiffness/(1-nu*nu),mu2=Yv*(1-nu),Q=this.triQ,ortho=Q.length>0;
     for(let k=0;k<this.triangleCount;k++){
-      if(torn[k]){const o=9*k;for(let q=0;q<9;q++)lin[o+q]=0;continue;}
       const a=3*tri[3*k],b=3*tri[3*k+1],c=3*tri[3*k+2],i0=inv[3*k],i1=inv[3*k+1],i2=inv[3*k+2],A=area[k];
       const ux=x[b]-x[a],uy=x[b+1]-x[a+1],uz=x[b+2]-x[a+2],vx=x[c]-x[a],vy=x[c+1]-x[a+1],vz=x[c+2]-x[a+2];
       const f1x=ux*i0,f1y=uy*i0,f1z=uz*i0,f2x=ux*i1+vx*i2,f2y=uy*i1+vy*i2,f2z=uz*i1+vz*i2;
@@ -696,9 +986,8 @@ export class Cloth {
       }
       return;
     }
-    const tri=this.triangles,inv=this.triInv,area=this.triArea,lin=this.triLin,nu=this.poissonRatio,Yv=this.membraneStiffness/(1-nu*nu),mu2=Yv*(1-nu),Q=this.triQ,ortho=Q.length>0,torn=this.torn;
+    const tri=this.triangles,inv=this.triInv,area=this.triArea,lin=this.triLin,nu=this.poissonRatio,Yv=this.membraneStiffness/(1-nu*nu),mu2=Yv*(1-nu),Q=this.triQ,ortho=Q.length>0;
     for(let k=0;k<this.triangleCount;k++){
-      if(torn[k])continue;
       const a=3*tri[3*k],b=3*tri[3*k+1],c=3*tri[3*k+2],i0=inv[3*k],i1=inv[3*k+1],i2=inv[3*k+2],A=area[k],o=9*k;
       const ux=p[b]-p[a],uy=p[b+1]-p[a+1],uz=p[b+2]-p[a+2],vx=p[c]-p[a],vy=p[c+1]-p[a+1],vz=p[c+2]-p[a+2];
       const d1x=ux*i0,d1y=uy*i0,d1z=uz*i0,d2x=ux*i1+vx*i2,d2y=uy*i1+vy*i2,d2z=uz*i1+vz*i2;
@@ -726,7 +1015,6 @@ export class Cloth {
     const tri=this.triangles,inv=this.triInv,area=this.triArea,lin=this.triLin,Q=this.triQ,ortho=Q.length>0;
     let nu=this.poissonRatio,Yv=this.membraneStiffness/(1-nu*nu),mu=.5*Yv*(1-nu);
     for(let k=0;k<this.triangleCount;k++){
-      if(this.torn[k])continue;
       // An orthotropic triangle is preconditioned as an isotropic one of its mean in-plane stiffness (the exact block is not needed here).
       if(ortho){const q=6*k;Yv=.5*(Q[q]+Q[q+1]);nu=Math.min(.49,Q[q+2]/Yv);mu=Q[q+5];}
       const i0=inv[3*k],i1=inv[3*k+1],i2=inv[3*k+2],A=area[k],o=9*k;
@@ -787,35 +1075,10 @@ export class Cloth {
     else{const m=.5*(s11+s22),d=Math.hypot(.5*(s11-s22),s12);out[0]=m+d;out[1]=m-d;}
     return out;
   }
-  private readonly scratch6=new Float64Array(6);private readonly scratch2=new Float64Array(2);
-  /** Change the tensile strengths of tearing (N/m) from the next step on; torn triangles stay torn. */
+  private readonly scratch6=new Float64Array(6);
+  /** Change the tensile strengths of tearing (N/m) from the next step on; cut edges stay cut. */
   setStrength(strength:{readonly warp:number;readonly weft?:number}):void {
     this.strengthWarp=num(strength.warp,'strength.warp',1e-9,1e15);this.strengthWeft=strength.weft===undefined?this.strengthWarp:num(strength.weft,'strength.weft',1e-9,1e15);
-  }
-  /** Number of torn triangles. */
-  get tornCount():number {return this.tornTotal;}
-  /** 1 per torn triangle (live, read only). */
-  get tornMask():Uint8Array {return this.torn;}
-  /** Tears the triangles whose yarn stress reached the strength; returns how many tore now. */
-  private tear():number {
-    if(!(this.strengthWarp<Infinity))return 0;
-    let count=0;const y=this.scratch2,T=this.triangleCount;
-    for(let k=0;k<T;k++){
-      if(this.torn[k])continue;
-      this.yarnStress(k,y);
-      if(y[0]>=this.strengthWarp||(this.triWarp.length?y[1]>=this.strengthWeft:false)){this.torn[k]=1;count++;}
-    }
-    if(count>0){
-      // A hinge on a torn triangle stores no bending energy; its couplings with the neighbouring hinges go with it.
-      const H=this.hingeCount,B=this.hingeB,nbr=this.hingeNbr,ht=this.hingeTris,dead=new Uint8Array(H);
-      for(let h=0;h<H;h++)if((ht[2*h]>=0&&this.torn[ht[2*h]])||(ht[2*h+1]>=0&&this.torn[ht[2*h+1]]))dead[h]=1;
-      for(let h=0;h<H;h++){
-        if(dead[h]){for(let q=0;q<5;q++)B[5*h+q]=0;continue;}
-        for(let q=0;q<4;q++){const f=nbr[4*h+q];if(f>=0&&dead[f])B[5*h+1+q]=0;}
-      }
-      this.tornTotal+=count;
-    }
-    return count;
   }
   /** Dihedral angle of a hinge; with `store`, its gradient goes to hingeGrad. */
   private dihedral(x:Float64Array,hh:number,store:boolean):number {
@@ -1245,7 +1508,6 @@ export class Cloth {
     if(p===0)return;
     const tri=this.triangles;
     for(let k=0;k<this.triangleCount;k++){
-      if(this.torn[k])continue;
       const a=3*tri[3*k],b=3*tri[3*k+1],c=3*tri[3*k+2],ux=y[b]-y[a],uy=y[b+1]-y[a+1],uz=y[b+2]-y[a+2],vx=y[c]-y[a],vy=y[c+1]-y[a+1],vz=y[c+2]-y[a+2];
       const fx=p/6*(uy*vz-uz*vy),fy=p/6*(uz*vx-ux*vz),fz=p/6*(ux*vy-uy*vx);
       f[a]+=fx;f[a+1]+=fy;f[a+2]+=fz;f[b]+=fx;f[b+1]+=fy;f[b+2]+=fz;f[c]+=fx;f[c+1]+=fy;f[c+2]+=fz;
@@ -1478,7 +1740,6 @@ export class Cloth {
     if(!this.windOn)return;
     const tri=this.triangles,x=this.positions,v=this.velocities,w=this.wind,q=.5*w[3]*w[4];
     for(let k=0;k<this.triangleCount;k++){
-      if(this.torn[k])continue;
       const a=3*tri[3*k],b=3*tri[3*k+1],c=3*tri[3*k+2],ux=x[b]-x[a],uy=x[b+1]-x[a+1],uz=x[b+2]-x[a+2],vx=x[c]-x[a],vy=x[c+1]-x[a+1],vz=x[c+2]-x[a+2];
       let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1e-300,A=.5*l;nx/=l;ny/=l;nz/=l;
       const un=(w[0]-(v[a]+v[b]+v[c])/3)*nx+(w[1]-(v[a+1]+v[b+1]+v[c+1])/3)*ny+(w[2]-(v[a+2]+v[b+2]+v[c+2])/3)*nz,s=q*un*Math.abs(un)*A/3;
@@ -1791,7 +2052,7 @@ export const CLOTH_SUBSYSTEM_ORDER=150;
  * damping, drag and friction make `total - exchanged` fall.
  * Events, emitted at the end of a step: 'contact-begin' and 'contact-end' with {body, index} when a body starts or stops
  * pressing on the cloth, and 'unconverged' with {residual, tolerance} when a step stopped at its iteration limit.
- * Tearing (`strength`) emits no event of its own here: read `tornCount` and `tornMask` after a step.
+ * Tearing (`strength`) emits no event of its own here: read `cutCount`, `tearLength` and `cutMask` after a step.
  */
 export function clothSubsystem<W,B>(target:Cloth|ClothCoupling<B>,options:{readonly id?:string;readonly order?:number}={}):Subsystem<W,B> {
   const coupling=target instanceof ClothCoupling?target:null,cloth=coupling?coupling.cloth:target as Cloth;

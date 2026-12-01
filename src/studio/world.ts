@@ -8,7 +8,7 @@ import { BRIDGE_LAYOUT as BRIDGE, roadClear, roadCenter, roadHalfWidth } from '.
 import { addBridgeApproaches } from './bridge-approaches';
 import { deckSupportGeometry, bridgeDeckFrames, bridgeRailPoint, DeckFrameStorage } from './bridge-deck';
 import {canopyRig} from './canopy-rig';
-import { SurfaceTopology, gridBorderPairs, updateSurfaceNormals } from './surface-topology';
+import { SurfaceTopology, gridBorderPairs, gridRim, updateSurfaceNormals } from './surface-topology';
 import { RiverWater } from './river-water';
 import { RiverSplash, clusterImpacts, waterContacts } from './river-impacts';
 import { DEFAULT_RIVER, normalizeRiver, type RiverSettings } from './river-settings';
@@ -95,6 +95,8 @@ export class StudioWorld {
   private stitchLinks:number[]=[];
   private panelSeams?:T.InstancedMesh;
   private seamLinks:number[]=[];
+  /** SI canopy: per link the two face corners its ends are drawn at (see prepareModelStorage). */
+  private linkCorners=new Int32Array(0);
   private plateEdges?:T.InstancedMesh;
   private pressSection?:T.InstancedMesh;
   private sectionSampler?:PressSectionSampler;
@@ -378,7 +380,16 @@ export class StudioWorld {
   setRiver(settings:RiverSettings):void {this.riverSettings=normalizeRiver(settings);this.water?.configure(this.riverSettings);this.invalidate(false);}
   setAutoRotate(enabled:boolean):void {this.controls.autoRotate=enabled;this.controls.autoRotateSpeed=.45;this.invalidate(false);}
   private prepareModelStorage():void {
-    this.topology=new SurfaceTopology(this.sim.faces);
+    // The SI canopy tears by splitting its mesh: every face stays drawn, at the drawn node of each corner (spare nodes
+    // beyond the grid's hold the copies a tear makes). Links are drawn at the corners of a face they bound.
+    const {cols,rows}=this.sim.config,splits=!!this.sim.canopySI;
+    this.topology=new SurfaceTopology(this.sim.faces,splits?{nodeCount:cols*rows,anchored:gridRim(cols,rows)}:undefined);
+    this.linkCorners=new Int32Array(splits?2*this.sim.links.length:0).fill(-1);
+    if(splits)this.sim.faces.forEach((f,k)=>f.links.forEach((l,q)=>{
+      if(l<0||this.linkCorners[2*l]>=0)return;
+      const e=this.sim.links[l],first=f.nodes[q]===e.a;
+      this.linkCorners[2*l]=3*k+(first?q:(q+1)%3);this.linkCorners[2*l+1]=3*k+(first?(q+1)%3:q);
+    }));
     this.sectionSampler=this.sim.id==='plate'?new PressSectionSampler(this.sim):undefined;
     this.borderPairs=gridBorderPairs(this.sim.config.cols,this.sim.config.rows);
     this.positionScratch=Array.from({length:this.sim.nodes.length},()=>[0,0,0]);
@@ -856,6 +867,8 @@ export class StudioWorld {
     const sim=this.sim;
     for(let i=0;i<this.positionScratch.length;i++){const p=this.positionScratch[i];p[0]=snapshot.positions[i*3];p[1]=snapshot.positions[i*3+1];p[2]=snapshot.positions[i*3+2];}
     const p=(i:number):Vec=>this.positionScratch[i];
+    // A link's end: its node, or on a split surface the drawn node at the corner of a face it bounds.
+    const corners=this.topology?.corners,end=(link:number,which:0|1,node:number):Vec=>corners&&this.linkCorners.length?p(corners[this.linkCorners[2*link+which]]):p(node);
     const colorFor=(strain:number)=>this.strainColor.setHSL(sim.id==='plate'?pressStrainHue(strain,snapshot.press?.settings??sim.press,sim.strength):(sim.canopySI?.52-Math.min(1,strain)*.52:.52-Math.min(1,strain/(sim.config.threshold*sim.strength))*.52),.84,.52);
     if(this.surface) {
       const g=this.surface.geometry;
@@ -865,6 +878,11 @@ export class StudioWorld {
       if(topology.update(snapshot.broken,snapshot.topologyIdentity)){
         for(let i=0;i<topology.count;i++)indices.setX(i,topology.indices[i]);
         indices.needsUpdate=true;g.setDrawRange(0,topology.count);
+        if(topology.corners){
+          const uv=g.getAttribute('uv'),{cols,rows}=sim.config;
+          sim.faces.forEach((f,k)=>{for(let q=0;q<3;q++){const node=f.nodes[q];uv.setXY(topology.corners![3*k+q],(node%cols)/(cols-1),Math.floor(node/cols)/(rows-1));}});
+          uv.needsUpdate=true;
+        }
       }
       const normals=g.getAttribute('normal');
       updateSurfaceNormals(g.getAttribute('position').array as Float32Array,topology.indices,topology.count,normals.array as Float32Array);normals.needsUpdate=true;
@@ -889,8 +907,8 @@ export class StudioWorld {
       this.borderMesh.count=k;this.borderMesh.instanceMatrix.needsUpdate=true;
     }
     if(this.panelSeams&&this.stitches){
-      this.seamLinks.forEach((index,i)=>{const e=sim.links[index],a=this.pointA,b=this.pointB;for(let j=0;j<3;j++){a[j]=p(e.a)[j];b[j]=p(e.b)[j];}a[1]+=.012;b[1]+=.012;this.instanceRod(this.panelSeams!,i,a,b,.012,!snapshot.broken[index]);});
-      this.stitchLinks.forEach((index,i)=>{const e=sim.links[index],a=p(e.a),b=p(e.b);for(let k=0;k<3;k++){
+      this.seamLinks.forEach((index,i)=>{const e=sim.links[index],a=this.pointA,b=this.pointB,pa=end(index,0,e.a),pb=end(index,1,e.b);for(let j=0;j<3;j++){a[j]=pa[j];b[j]=pb[j];}a[1]+=.012;b[1]+=.012;this.instanceRod(this.panelSeams!,i,a,b,.012,!snapshot.broken[index]);});
+      this.stitchLinks.forEach((index,i)=>{const e=sim.links[index],a=end(index,0,e.a),b=end(index,1,e.b);for(let k=0;k<3;k++){
         const start=(k+.15)/3,end=(k+.55)/3;
         for(let j=0;j<3;j++){this.pointA[j]=a[j]+(b[j]-a[j])*start+(j===1?.015:0);this.pointB[j]=a[j]+(b[j]-a[j])*end+(j===1?.015:0);}
         this.instanceRod(this.stitches!,i*3+k,this.pointA,this.pointB,.006,!snapshot.broken[index]);

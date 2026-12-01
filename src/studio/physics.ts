@@ -9,6 +9,7 @@ import { scaledNorm3 } from './norm3.ts';
 import { normalizePress, metalFor, sheetThickness, toolHeightAt, type PressSettings } from './press-settings.ts';
 import { StudioPressSI, PRESS_RATED_FORCE } from './press-si.ts';
 import { StudioCanopySI, CANOPY_SNOW_PER_LOAD, CANOPY_WIND_PER_UNIT } from './canopy-si.ts';
+import { splitSurfaceCorners, gridRim } from './surface-topology.ts';
 export type StudyId = 'canopy' | 'plate' | 'bridge';
 export type Vec = [number, number, number];
 export type LinkKind = 'warp' | 'weft' | 'shear' | 'bend' | 'cable' | 'hanger' | 'deck' | 'crossbeam';
@@ -290,8 +291,10 @@ export class FailureSimulation {
   /** The SI canopy (canopy study on STUDIO_CANOPY_SI_BACKEND). */
   canopySI?:StudioCanopySI;
   private canopyOwed=0;private canopyTris:number[]=[];private canopyUse=new Float64Array(0);private canopyTorn=0;
-  /** Link index of each edge of each canopy triangle, and the triangles on each link. */
-  private linkTris?:number[][];
+  /** The SI canopy tears by splitting its mesh (cloth.ts): the drawn sheet has a spare node for every face corner beyond
+   * the grid's (3 per face in all, the most a split mesh can need). Per face corner its drawn node (splitSurfaceCorners,
+   * from the links cut), per drawn node the cloth node it shows (-1 for a spare not in use) and the grid node it came from. */
+  private canopyGridNodes=0;private canopyCorners=new Uint32Array(0);private canopySlotNode=new Int32Array(0);private canopySlotOrigin=new Int32Array(0);
 
   get activeConstraintCount(): number { return this.activeConstraintLength; }
 
@@ -325,10 +328,14 @@ export class FailureSimulation {
     if(backend===STUDIO_CANOPY_SI_BACKEND){
       this.canopyTris=this.faces.flatMap(f=>f.nodes);
       this.canopySI=new StudioCanopySI(this.nodes,this.canopyTris,this.config.cols,this.config.rows,1/60,1,this.config.floor);
+      // Spare drawn nodes for the corners a tear separates (see canopyCorners).
+      this.canopyGridNodes=this.nodes.length;
+      while(this.nodes.length<3*this.faces.length){const r=this.nodes[0].rest;this.nodes.push({p:[...r],prev:[...r],rest:[...r],inverseMass:1,strain:0});}
       this.canopyUse=new Float64Array(this.nodes.length);
-      this.linkTris=this.links.map(()=>[]);this.faces.forEach((f,t)=>{for(const l of f.links)if(l>=0)this.linkTris![l].push(t);});
+      this.canopyCorners=new Uint32Array(3*this.faces.length);this.canopySlotNode=new Int32Array(this.nodes.length);this.canopySlotOrigin=new Int32Array(this.nodes.length);
+      this.syncCanopySlots();
       // The pretensioned sheet under its weight is the starting shape.
-      for(let i=0;i<this.nodes.length;i++){const n=this.nodes[i];for(let k=0;k<3;k++){n.p[k]=n.prev[k]=this.canopySI.cloth.positions[3*i+k];}}
+      this.placeCanopy();for(const n of this.nodes)for(let k=0;k<3;k++)n.prev[k]=n.p[k];
       this.step=this.stepCanopySI;
     }
     if(backend===STUDIO_PRESS_SI_BACKEND){
@@ -349,20 +356,39 @@ export class FailureSimulation {
     c.setLoads(this.load*CANOPY_SNOW_PER_LOAD,this.wind*CANOPY_WIND_PER_UNIT);
     this.canopyOwed+=dt;
     while(this.canopyOwed>=c.dt-1e-12){this.canopyOwed-=c.dt;c.step();}
-    const x=c.cloth.positions;
-    for(let i=0;i<this.nodes.length;i++){const n=this.nodes[i];for(let k=0;k<3;k++){n.prev[k]=n.p[k];n.p[k]=x[3*i+k];}}
-    c.utilisation(this.canopyUse,this.canopyTris);this.maxStrain=0;
-    for(let i=0;i<this.nodes.length;i++){this.nodes[i].strain=this.canopyUse[i];this.maxStrain=Math.max(this.maxStrain,this.canopyUse[i]);}
-    const torn=c.cloth.tornCount;
+    const torn=c.cloth.cutCount;
     if(torn>this.canopyTorn){
-      const mask=c.cloth.tornMask,lt=this.linkTris!;
-      // A link is drawn broken when every triangle on it has torn.
-      for(let l=0;l<this.links.length;l++){const ts=lt[l];if(!this.links[l].broken&&ts.length>0&&ts.every(t=>mask[t]))this.breakLink(l,false);}
+      // A link is drawn torn when the cloth cut its edge; the drawn sheet splits where the cloth did.
+      const mask=c.cloth.cutMask;
+      for(let o=0;o<mask.length;o++){if(!mask[o])continue;const l=this.faces[(o/3)|0].links[o%3];if(l>=0&&!this.links[l].broken)this.breakLink(l,false);}
       if(this.canopyTorn===0)this.events.push({time:this.time,type:'break',message:`Fabric tears · yarn stress reached ${(c.strengthWarp/1e3).toFixed(0)} kN/m`,connection:0});
-      this.canopyTorn=torn;this.firstYield=true;this.rebuildActiveConstraints();
+      this.canopyTorn=torn;this.firstYield=true;this.rebuildActiveConstraints();this.syncCanopySlots();
     }
+    this.placeCanopy();
     const def=this.deflection();this.peakDeflection=Math.max(this.peakDeflection,def);
     if(!this.collapseRecorded&&torn>0&&def>2){this.collapseRecorded=true;this.events.push({time:this.time,type:'collapse',message:'Membrane torn through · fabric falling',connection:-1});}
+  }
+  /** The drawn node of every face corner from the links torn, and the cloth node each drawn node shows. */
+  private syncCanopySlots():void {
+    const c=this.canopySI!,broken=new Uint8Array(this.links.length);
+    for(let l=0;l<this.links.length;l++)broken[l]=this.links[l].broken?1:0;
+    const used=splitSurfaceCorners(this.faces,broken,this.canopyGridNodes,gridRim(this.config.cols,this.config.rows),this.canopyCorners);
+    if(used>this.nodes.length||used!==c.cloth.nodeCount)throw new RangeError(`SI canopy: ${used} drawn nodes for ${c.cloth.nodeCount} cloth nodes`);
+    const slot=this.canopySlotNode,origin=this.canopySlotOrigin,tri=c.cloth.triangles;slot.fill(-1);origin.fill(0);
+    for(let k=0;k<this.canopyCorners.length;k++){
+      const d=this.canopyCorners[k],node=tri[k];
+      if(slot[d]>=0&&slot[d]!==node)throw new RangeError('SI canopy: the drawn sheet and the cloth split differently');
+      slot[d]=node;origin[d]=this.faces[(k/3)|0].nodes[k%3];
+    }
+  }
+  /** Drawn nodes at their cloth nodes (a spare not in use sits on the first corner post), coloured by utilisation. */
+  private placeCanopy():void {
+    const c=this.canopySI!,x=c.cloth.positions,use=c.utilisation(),slot=this.canopySlotNode;this.maxStrain=0;
+    for(let i=0;i<this.nodes.length;i++){
+      const n=this.nodes[i],node=slot[i]>=0?slot[i]:0;
+      for(let k=0;k<3;k++){n.prev[k]=n.p[k];n.p[k]=x[3*node+k];}
+      n.strain=this.canopyUse[i]=slot[i]>=0?use[node]:0;this.maxStrain=Math.max(this.maxStrain,n.strain);
+    }
   }
   /** Plate on the SI press brake: the ram cycle and the solved section drawn on the sheet's nodes. */
   private stepPressSI(dt=FIXED_DT):void {
@@ -803,12 +829,14 @@ export class FailureSimulation {
     let max=0;
     for(let i=0;i<this.nodes.length;i++) {
       if(this.id==='bridge'&&i%4>1) continue;
-      max=Math.max(max,(this.canopySI?this.canopySI.settled[i]:this.nodes[i].rest[1])-this.nodes[i].p[1]);
+      max=Math.max(max,(this.canopySI?this.canopySI.settled[this.canopySlotOrigin[i]]:this.nodes[i].rest[1])-this.nodes[i].p[1]);
     }
     return max;
   }
+  /** Edges inside the SI canopy's sheet (shared by two faces): the edges a tear can cut. */
+  canopyInteriorEdges(): number {const seen=new Set<number>();let n=0;for(const f of this.faces)for(const l of f.links){if(l<0)continue;if(seen.has(l))n++;else seen.add(l);}return n;}
   /** The failure count a snapshot reports (response.broken): torn cloth links, eroded press elements, or broken links. */
-  snapshotBroken(): number {return this.canopySI?this.canopySI.cloth.tornCount:this.pressSI?this.siEroded:this.brokenCount;}
+  snapshotBroken(): number {return this.canopySI?this.canopySI.cloth.cutCount:this.pressSI?this.siEroded:this.brokenCount;}
   response(): Response {
     let damage=0,plastic=0;
     for(const e of this.links) { damage=Math.max(damage,e.damage);plastic=Math.max(plastic,e.plastic); }
@@ -818,7 +846,7 @@ export class FailureSimulation {
       phase:this.responsePhase(damage)};
   }
   private responsePhase(damage: number): string {
-    if(this.canopySI)return this.collapseRecorded?'Collapsed':this.canopySI.cloth.tornCount?'Tearing':this.load>.02?'Loaded · elastic':'Ready';
+    if(this.canopySI)return this.collapseRecorded?'Collapsed':this.canopySI.cloth.cutCount?'Tearing':this.load>.02?'Loaded · elastic':'Ready';
     if(this.pressSI)return this.brokenCount?'Cracked through':this.siEroded?'Cracking':this.firstYield?'Plastic deformation':this.load>0?'Elastic response':'Ready';
     return this.collapseRecorded?(this.id==='plate'?'Perforated':'Collapsed'):this.brokenCount?'Fracturing':this.firstYield?'Plastic deformation':damage>.05?'Damage accumulating':this.load>.02?'Elastic response':'Ready';
   }
@@ -855,7 +883,7 @@ export class FailureSimulation {
       const n=this.nodes[i],offset=i*3;
       target.positions[offset]=n.p[0];target.positions[offset+1]=n.p[1];target.positions[offset+2]=n.p[2];
       target.strains[i]=n.strain;
-      if(this.id!=='bridge'||i%4<2)deflection=Math.max(deflection,(this.canopySI?this.canopySI.settled[i]:n.rest[1])-n.p[1]);
+      if(this.id!=='bridge'||i%4<2)deflection=Math.max(deflection,(this.canopySI?this.canopySI.settled[this.canopySlotOrigin[i]]:n.rest[1])-n.p[1]);
     }
     for(let i=0;i<this.links.length;i++) {
       const e=this.links[i];target.broken[i]=e.broken?1:0;
@@ -875,7 +903,7 @@ export class FailureSimulation {
     target.punchY=this.punchY;
     const r=target.response;
     r.time=this.time;r.load=this.load;r.deflection=deflection;r.strain=this.maxStrain;
-    if(this.canopySI){r.broken=this.canopySI.cloth.tornCount;}
+    if(this.canopySI){r.broken=this.canopySI.cloth.cutCount;}
     else if(this.pressSI){r.broken=this.siEroded;damage=this.siEroded/this.pressSI.brake.body.tetCount;plastic=this.siPlastic;}
     else r.broken=this.brokenCount;
     r.damage=damage;r.plastic=plastic;r.phase=this.responsePhase(damage);
@@ -920,7 +948,7 @@ export class FailureSimulation {
     }
     if(this.canopySI){
       checkpointAssert(s&&typeof s==='object'&&typeof s.canopyOwed==='number'&&typeof s.canopyTorn==='number'&&s.canopyUse instanceof Float64Array&&s.canopyUse.length===this.canopyUse.length&&'canopy' in s,'si.canopy');
-      restoreFields(this.canopySI,s.canopy,CANOPY_SI_FIELDS);this.canopyOwed=s.canopyOwed as number;this.canopyTorn=s.canopyTorn as number;this.canopyUse.set(s.canopyUse as Float64Array);return;
+      restoreFields(this.canopySI,s.canopy,CANOPY_SI_FIELDS);this.canopyOwed=s.canopyOwed as number;this.canopyTorn=s.canopyTorn as number;this.canopyUse.set(s.canopyUse as Float64Array);this.syncCanopySlots();return;
     }
     throw new RangeError('This Studio backend has no SI state');
   }

@@ -4,10 +4,12 @@
  * `pvc-polyester-fabric`: areal density, orthotropic warp/weft stiffness, warp and weft strength), warp along x,
  * held at its four corners on the posts, with a pretensioned steel edge cable along each side. The fabric is
  * pretensioned by a stress-free shape 0.4% smaller in plan than the drawn one. Loads: its weight, a snow load on the
- * plan area (kPa) and wind by EN 1991-1-4 for a free-standing (canopy) roof: the peak velocity pressure q_p(z) of
- * section 4 (mean wind and gusts, terrain category II) and the net pressure and force coefficients of Table 7.6
- * (monopitch canopy, 0 degrees, empty, phi = 0), applied to the nodes as pressures on the plan area. Triangles tear when
- * the stress along a yarn reaches its strength.
+ * plan area (kPa) carried as the mass of the snow (q / g per m^2, so the fabric carries its inertia; it slides off fabric
+ * steeper than 60 degrees, EN 1991-1-3 Table 5.2) and wind by EN 1991-1-4 for a free-standing (canopy) roof: the peak
+ * velocity pressure q_p(z) of section 4 (mean wind and gusts, terrain category II) and the net pressure and force
+ * coefficients of Table 7.6 (monopitch canopy, 0 degrees, empty, phi = 0), applied to the nodes as pressures on the plan
+ * area. The fabric tears along the mesh edges where the yarns across an edge reach their strength; the cloth splits its
+ * nodes there, so the sheet parts into flaps that stay on the cables (cloth.ts).
  */
 import {Cloth,CLOTH_SOLVER_ID} from '../engine/cloth.ts';
 import {fabricMaterial} from '../engine/materials.ts';
@@ -85,12 +87,20 @@ export function canopyNetPressure(form:'force'|'local',windCase:CanopyWindCase,q
 /** Edge cables: 12 mm steel wire rope, E A about 100 GPa x 85 mm^2 (a typical figure, not from the library), pretensioned 0.3%. */
 export const CANOPY_CABLE={axialStiffness:8.5e6,restLengthFactor:.997};
 export const CANOPY_PRESTRAIN=.004;
-export const CANOPY_NOTE='SI model. Modelled: a PVC-coated polyester membrane with orthotropic warp/weft stiffness and strength from the library (shear stiffness unverified), corner supports, pretensioned steel edge cables, its weight, snow on the plan area, wind uplift by EN 1991-1-4 (peak velocity pressure with its gust factor, terrain II; canopy force coefficient of Table 7.6 placed d/4 from the windward edge), and tearing when a yarn reaches its strength. Not modelled: the fabric\'s nonlinear and creeping response, seams, wind as a flow around the deforming sheet (no flutter, no gust time history), ponding drainage, and tear growth finer than the 0.3 m mesh.';
+export const CANOPY_NOTE='SI model. Modelled: a PVC-coated polyester membrane with orthotropic warp/weft stiffness and strength from the library (shear stiffness unverified), corner supports, pretensioned steel edge cables, its weight, snow on the plan area as a load with mass (it slides off fabric steeper than 60 degrees, EN 1991-1-3), wind uplift by EN 1991-1-4 (peak velocity pressure with its gust factor, terrain II; canopy force coefficient of Table 7.6 placed d/4 from the windward edge), and tearing along the mesh edges when the yarns across an edge reach their strength: the fabric splits into flaps that stay hung on the cables. Not modelled: the fabric\'s nonlinear and creeping response, seams, wind as a flow around the deforming sheet (no flutter, no gust time history), ponding drainage, snow as a material (it moves with the fabric until it slides off), and tear paths finer than the 0.3 m mesh.';
+/** Gravity of the cloth, m/s^2: snow of q Pa on the plan is q / g kg/m^2 riding on the fabric. */
+const G=9.81;
+/** Snow slides off fabric this steep, degrees from the horizontal: EN 1991-1-3 Table 5.2 gives mu_1 = 0.8 (60 - alpha) / 30, zero at 60 degrees. */
+export const CANOPY_SNOW_SLIDE_ANGLE=60;
 
 export interface CanopyNodeView {readonly rest:readonly number[]}
 export class StudioCanopySI {
-  readonly cloth:Cloth;readonly corners:number[];readonly area:Float64Array;
-  /** Rest (equilibrium under weight and pretension) height of every node, m. */
+  readonly cloth:Cloth;readonly corners:number[];
+  /** Plan area per cloth node, m^2: a third of the drawn plan area of each triangle at it (wind acts on all of it). */
+  area:Float64Array;
+  /** Plan area per cloth node that still carries snow, m^2 (snow has slid off the triangles marked in `shed`). */
+  snowArea:Float64Array;
+  /** Rest (equilibrium under weight and pretension) height of every node as drawn, m. */
   readonly settled:Float64Array;
   readonly dt:number;
   /** Tensile strength along warp and weft, N/m (library value times the Studio's strength factor). */
@@ -98,10 +108,15 @@ export class StudioCanopySI {
   private readonly baseStrength:[number,number];private strengthScale:number;
   solveSeconds=0;modelSeconds=0;
   private snow=0;private windSpeed=0;
-  /** Wind: the plan position of every node, the plan box, the case of Table 7.6 and the pressure form; the peak velocity pressure applied now and its target, Pa. */
-  readonly planX:Float64Array;readonly planZ:Float64Array;readonly plan:{x0:number;d:number;z0:number;b:number};readonly height:number;
+  /** The node of the drawn sheet at every triangle corner, as built (a tear duplicates cloth nodes; this does not change). */
+  private readonly drawnCorner:Uint32Array;
+  /** A third of the drawn plan area of each triangle, m^2, and 1 for a triangle whose snow has slid off. */
+  private readonly cornerArea:Float64Array;readonly shed:Uint8Array;
+  /** Wind: the plan position of every cloth node, the plan box, the case of Table 7.6 and the pressure form; the peak velocity pressure applied now and its target, Pa. */
+  planX:Float64Array;planZ:Float64Array;readonly plan:{x0:number;d:number;z0:number;b:number};readonly height:number;
   windCase:CanopyWindCase='min0';windForm:'force'|'local'='force';
-  private qTarget=0;private qNow=0;private readonly windForce:Float64Array;
+  private qTarget=0;private qNow=0;private windForce:Float64Array;
+  private use=new Float64Array(0);private nodesSeen:number;
   /** Rate the wind pressure rises or falls to its target, Pa/s (the snow load ramps at 5.5 kPa/s). */
   static readonly WIND_RAMP=1000;
   constructor(nodes:readonly CanopyNodeView[],triangles:readonly number[],cols:number,rows:number,dt:number,strengthScale=1,floorY=0){
@@ -117,23 +132,39 @@ export class StudioCanopySI {
     const row=(j:number)=>Array.from({length:cols},(_,i)=>corner(i,j)),col=(i:number)=>Array.from({length:rows},(_,j)=>corner(i,j));
     this.dt=dt;
     this.cloth=new Cloth({positions,restPositions:rest,triangles,material,pinned:this.corners,cables:[side(row(0)),side(row(rows-1)),side(col(0)),side(col(cols-1))],
-      config:{dt,gravity:[0,-9.81,0],drag:1.5,maxNewtonIterations:60},contact:{offset:.01}});
+      config:{dt,gravity:[0,-G,0],drag:1.5,maxNewtonIterations:60},contact:{offset:.01}});
     this.cloth.addBody({shape:{kind:'plane',normal:[0,1,0]},type:'static',position:[0,floorY,0],rotation:[0,0,0,1],friction:.3});
+    this.drawnCorner=Uint32Array.from(triangles);
     // Plan position and box (the drawn shape), and the height of the roof above the floor for q_p(z).
     this.planX=Float64Array.from(nodes,p=>p.rest[0]);this.planZ=Float64Array.from(nodes,p=>p.rest[2]);
     {let x0=Infinity,x1=-Infinity,z0=Infinity,z1=-Infinity;for(let i=0;i<n;i++){x0=Math.min(x0,this.planX[i]);x1=Math.max(x1,this.planX[i]);z0=Math.min(z0,this.planZ[i]);z1=Math.max(z1,this.planZ[i]);}this.plan={x0,d:x1-x0,z0,b:z1-z0};}
     this.height=this.corners.reduce((sum,c)=>sum+nodes[c].rest[1],0)/4-floorY;
     this.windForce=new Float64Array(n);
-    // Plan area per node: a third of each triangle's horizontal projection.
-    this.area=new Float64Array(n);
+    // Plan area per corner: a third of each triangle's horizontal projection.
+    this.cornerArea=new Float64Array(triangles.length);this.shed=new Uint8Array(triangles.length/3);
     for(let t=0;t<triangles.length;t+=3){
       const a=triangles[t],b=triangles[t+1],c=triangles[t+2],A=Math.abs((positions[3*b]-positions[3*a])*(positions[3*c+2]-positions[3*a+2])-(positions[3*c]-positions[3*a])*(positions[3*b+2]-positions[3*a+2]))/2;
-      this.area[a]+=A/3;this.area[b]+=A/3;this.area[c]+=A/3;
+      this.cornerArea[t]=this.cornerArea[t+1]=this.cornerArea[t+2]=A/3;
     }
+    this.area=new Float64Array(n);this.snowArea=new Float64Array(n);this.nodesSeen=n;this.nodeAreas();
     // Form finding: the pretensioned sheet under its own weight (once per set-up and realm, see formFound).
     const key=JSON.stringify([cols,rows,dt,strengthScale,floorY,triangles.length,Array.from(positions)]),found=formFound.get(key);
     if(found)this.cloth.restoreState(found);else{this.cloth.solveStatic();formFound.set(key,this.cloth.saveState());}
     this.settled=Float64Array.from({length:n},(_,i)=>this.cloth.positions[3*i+1]);
+  }
+  /** Plan areas per cloth node from the corners it holds now. */
+  private nodeAreas():void {
+    const tri=this.cloth.triangles,n=this.cloth.nodeCount;
+    if(this.area.length!==n){this.area=new Float64Array(n);this.snowArea=new Float64Array(n);}else{this.area.fill(0);this.snowArea.fill(0);}
+    for(let c=0;c<tri.length;c++){const i=tri[c],A=this.cornerArea[c];this.area[i]+=A;if(!this.shed[(c/3)|0])this.snowArea[i]+=A;}
+  }
+  /** After a tear split nodes: the new nodes take the plan position of the drawn node they came from. */
+  private nodesChanged():void {
+    const n=this.cloth.nodeCount,tri=this.cloth.triangles,old=this.planX.length;
+    const grow=(a:Float64Array)=>{const b=new Float64Array(n);b.set(a);return b;};
+    this.planX=grow(this.planX);this.planZ=grow(this.planZ);this.windForce=new Float64Array(n);
+    for(let c=0;c<tri.length;c++){const i=tri[c];if(i>=old){this.planX[i]=this.planX[this.drawnCorner[c]];this.planZ[i]=this.planZ[this.drawnCorner[c]];}}
+    this.nodesSeen=n;this.nodeAreas();this.applyLoads();
   }
   /** Snow load on the plan area, Pa, and basic wind velocity v_b along +x, m/s. Snow applies from the next step; the wind pressure ramps to its target at WIND_RAMP. */
   setLoads(snow:number,windSpeed:number):void {
@@ -141,6 +172,8 @@ export class StudioCanopySI {
     if(snow!==this.snow){this.snow=snow;this.applyLoads();}
   }
   get snowLoad():number {return this.snow;}
+  /** Mass of snow on the fabric now, kg. */
+  get snowMass():number {let s=0;for(let i=0;i<this.snowArea.length;i++)s+=this.snowArea[i];return s*this.snow/G;}
   /** Peak velocity pressure applied now and its target, Pa. */
   get windPressure():number {return this.qNow;}
   get windTarget():number {return this.qTarget;}
@@ -148,38 +181,54 @@ export class StudioCanopySI {
   get windForces():Float64Array {return this.windForce;}
   /** The vertical resultant of the applied wind, N (+ up), and its centre along the wind measured from the windward edge, m. */
   windResultant():{force:number;centre:number} {let f=0,m=0;for(let i=0;i<this.windForce.length;i++){f+=this.windForce[i];m+=this.windForce[i]*(this.planX[i]-this.plan.x0);}return {force:f,centre:f!==0?m/f:NaN};}
-  /** Nodal forces: snow down on the plan area, wind as net pressure on the plan (+ c_p,net down) at the current q. */
+  /**
+   * Loads on the nodes. Snow is the weight of snow lying on the fabric: q / g kg per m^2 of plan rides on each node as extra
+   * mass, so gravity gives its weight and the fabric carries its inertia (a sheet that tears does not fall faster than snow
+   * falls). Wind is a net pressure on the plan (+ c_p,net down) at the current q, as a nodal force.
+   */
   private applyLoads():void {
     const p=this.qNow>0?canopyNetPressure(this.windForm,this.windCase,this.qNow,{x:this.planX,z:this.planZ,area:this.area},this.plan):null;
-    for(let i=0;i<this.area.length;i++){this.windForce[i]=p?-p[i]*this.area[i]:0;this.cloth.setNodalForce(i,[0,-this.snow*this.area[i]+this.windForce[i],0]);}
+    for(let i=0;i<this.area.length;i++){
+      this.windForce[i]=p?-p[i]*this.area[i]:0;
+      this.cloth.setNodalForce(i,[0,this.windForce[i],0]);this.cloth.setExtraMass(i,this.snow*this.snowArea[i]/G);
+    }
   }
   /** Fabric strength as a multiple of the library's. */
   setStrengthScale(scale:number):void {
     if(scale===this.strengthScale)return;this.strengthScale=scale;
     this.strengthWarp=this.baseStrength[0]*scale;this.strengthWeft=this.baseStrength[1]*scale;this.cloth.setStrength({warp:this.strengthWarp,weft:this.strengthWeft});
   }
+  /** Marks the triangles steeper than CANOPY_SNOW_SLIDE_ANGLE while they carry snow: their snow slides off for good. Returns whether any did. */
+  private shedSnow():boolean {
+    if(!(this.snow>0))return false;
+    const x=this.cloth.positions,tri=this.cloth.triangles,limit=Math.cos(CANOPY_SNOW_SLIDE_ANGLE*Math.PI/180);let any=false;
+    for(let k=0;k<this.shed.length;k++){
+      if(this.shed[k])continue;
+      const a=3*tri[3*k],b=3*tri[3*k+1],c=3*tri[3*k+2];
+      const ux=x[b]-x[a],uy=x[b+1]-x[a+1],uz=x[b+2]-x[a+2],vx=x[c]-x[a],vy=x[c+1]-x[a+1],vz=x[c+2]-x[a+2];
+      const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+      if(Math.abs(ny)<limit*Math.hypot(nx,ny,nz)){this.shed[k]=1;any=true;}
+    }
+    return any;
+  }
   step():void {
     const start=performance.now();
-    // Snow on fabric that has torn away from every triangle round a node slides off: its node keeps only its own weight.
-    if(this.cloth.tornCount>this.tornSeen){
-      this.tornSeen=this.cloth.tornCount;const mask=this.cloth.tornMask,alive=new Uint8Array(this.area.length),tri=this.cloth.triangles;
-      for(let t=0;t<mask.length;t++)if(!mask[t])for(let q=0;q<3;q++)alive[tri[3*t+q]]=1;
-      let changed=false;for(let i=0;i<alive.length;i++)if(!alive[i]&&this.area[i]>0){this.area[i]=0;changed=true;}
-      if(changed)this.applyLoads();
-    }
+    if(this.cloth.nodeCount!==this.nodesSeen)this.nodesChanged();
+    if(this.shedSnow()){this.nodeAreas();this.applyLoads();}
     if(this.qNow!==this.qTarget){const r=StudioCanopySI.WIND_RAMP*this.dt;this.qNow=Math.abs(this.qTarget-this.qNow)<=r?this.qTarget:this.qNow+Math.sign(this.qTarget-this.qNow)*r;this.applyLoads();}
     this.cloth.step();this.solveSeconds+=(performance.now()-start)/1000;this.modelSeconds+=this.dt;
+    if(this.cloth.nodeCount!==this.nodesSeen)this.nodesChanged();
   }
-  private tornSeen=0;
   /** Total vertical support reaction at the four corners, N (up positive). */
   supportReaction():number {const r=this.cloth.reactions;let s=0;for(const c of this.corners)s+=r[3*c+1];return s;}
-  /** Utilisation of the most stressed yarn at each node: the largest yarn stress over strength of the triangles around it. */
-  utilisation(out:Float64Array,triangles:readonly number[]):Float64Array {
-    out.fill(0);const y=[0,0],warp=this.strengthWarp,weft=this.strengthWeft;
-    for(let t=0;t<triangles.length/3;t++){
-      if(this.cloth.tornMask[t]){continue;}
+  /** Utilisation at each cloth node: the largest yarn stress over strength of the triangles around it (live, read only). */
+  utilisation():Float64Array {
+    const n=this.cloth.nodeCount,tri=this.cloth.triangles,y=[0,0],warp=this.strengthWarp,weft=this.strengthWeft;
+    if(this.use.length!==n)this.use=new Float64Array(n);
+    const out=this.use;out.fill(0);
+    for(let t=0;t<this.cloth.triangleCount;t++){
       this.cloth.yarnStress(t,y);const u=Math.max(y[0]/warp,y[1]/weft,0);
-      for(let q=0;q<3;q++){const i=triangles[3*t+q];if(u>out[i])out[i]=u;}
+      for(let q=0;q<3;q++){const i=tri[3*t+q];if(u>out[i])out[i]=u;}
     }
     return out;
   }

@@ -11178,6 +11178,12 @@ export declare class Cloth {
   scheme: 'implicit' | 'naive-staggered';
   bodyStepFactor: number;
   mass(): number;
+  setExtraMass(node: number, kg: number): void;
+  extraMassOf(node: number): number;
+  get cutCount(): number;
+  get tearLength(): number;
+  get cutMask(): Uint8Array;
+  cutEdge(nodeA: number, nodeB: number): boolean;
   pin(node: number, position?: ArrayLike<number>): void;
   release(node: number): void;
   isPinned(node: number): boolean;
@@ -11209,8 +11215,6 @@ export declare class Cloth {
   cableTensions(out?: Float64Array<ArrayBuffer>): Float64Array;
   yarnStress(triangle: number, out?: number[] | Float64Array): number[] | Float64Array;
   setStrength(strength: { readonly warp: number; readonly weft?: number; }): void;
-  get tornCount(): number;
-  get tornMask(): Uint8Array;
   step(count?: number): void;
   solveStatic(options?: { readonly pseudoStep?: number; readonly maxIterations?: number; }): ClothStaticResult;
   bodyPosition(index: number): Float64Array;
@@ -11520,7 +11524,7 @@ bodies as `exchanged`; the bodies themselves are not counted (track them with `s
 damping, drag and friction make `total - exchanged` fall.
 Events, emitted at the end of a step: 'contact-begin' and 'contact-end' with {body, index} when a body starts or stops
 pressing on the cloth, and 'unconverged' with {residual, tolerance} when a step stopped at its iteration limit.
-Tearing (`strength`) emits no event of its own here: read `tornCount` and `tornMask` after a step.
+Tearing (`strength`) emits no event of its own here: read `cutCount`, `tearLength` and `cutMask` after a step.
 
 ```ts
 export declare function clothSubsystem<W, B>(target: Cloth | ClothCoupling<B>, options?: {
