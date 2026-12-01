@@ -27,7 +27,7 @@ export class MaterialLabWorld {
   private liquidSection=3;private sectionVisible=false;
   private water?:T.Mesh<T.BufferGeometry>;private waterSides?:T.Mesh<T.BufferGeometry>;private foam?:T.InstancedMesh;
   private dummy=new T.Object3D();private color=new T.Color();private localVertices=new Float32Array();private ranges:number[]=[];
-  private rubberRest?:Float32Array;private concreteSpalled=-1;private concreteFaces:Uint32Array=new Uint32Array(0);private concreteOwners:Uint32Array=new Uint32Array(0);private paneRest?:Float32Array;private labels:T.Texture[]=[];private view:LabView='hero';private disposed=false;private recovering=false;private recovery?:Promise<void>;
+  private rubberRest?:Float32Array;private concreteSpalled=-1;private concreteFaces:Uint32Array=new Uint32Array(0);private concreteOwners:Uint32Array=new Uint32Array(0);private paneRest?:Float32Array;private paneCells?:Int32Array;private matrices=new Float32Array(0);private labels:T.Texture[]=[];private view:LabView='hero';private disposed=false;private recovering=false;private recovery?:Promise<void>;
   /** Called after a lost WebGPU device has been replaced by the WebGL renderer. */
   onBackendChange?:()=>void;
   private tint:T.MeshPhysicalMaterial;private ripple=riverNormals();private lastFrame?:LabFrame;private rotate=false;private key=new T.DirectionalLight('#fff1d7',3.6);
@@ -252,9 +252,10 @@ export class MaterialLabWorld {
     this.cylinder(.15,.3,[m.impactX,r.pivotY+.02,0],'steel').rotation.z=Math.PI/2;
     this.buildPieces(true);
     const paneMaterial=this.own(this.tint.clone());paneMaterial.transmission=.82;paneMaterial.opacity=1;paneMaterial.ior=1.5;paneMaterial.thickness=m.settings.size/1000;paneMaterial.envMapIntensity=1.25;
-    // The intact pane bends with the plate: one vertex column per node on both faces.
+    // The intact pane bends with the plate: each vertex follows the plane of the crack-network cell it lies in.
     this.intactPane=this.mesh(new T.BoxGeometry(m.panelWidth,m.panelHeight,m.settings.size/1000,m.plate.cx,m.plate.cy,1),paneMaterial,[0,m.panelCenterY,0]);this.intactPane.castShadow=false;
     this.paneRest=(this.intactPane.geometry.getAttribute('position').array as Float32Array).slice();
+    const rest=this.paneRest;this.paneCells=new Int32Array(rest.length/3);for(let k=0;k<this.paneCells.length;k++)this.paneCells[k]=m.mesh.cellAt(rest[3*k],rest[3*k+1]+m.panelCenterY);
   }
   private buildPressRig():void {
     const rubber=this.model.id==='rubber',width=rubber?2.5:3.4,depth=rubber?1.65:2.7,height=rubber?3.75:4.9;
@@ -332,7 +333,8 @@ export class MaterialLabWorld {
     const g=new T.BufferGeometry();g.setAttribute('position',new T.BufferAttribute(new Float32Array(local.length),3).setUsage(T.DynamicDrawUsage));g.setAttribute('uv',new T.BufferAttribute(Float32Array.from(uv),2));
     if(!glass){g.setAttribute('color',new T.BufferAttribute(Float32Array.from(colors),3));this.tint.vertexColors=true;}
     this.specimen=this.mesh(g,this.tint,[0,0,0]);this.specimen.frustumCulled=false;this.specimen.castShadow=!glass;
-    if(glass){const edges=new T.BufferGeometry();edges.setAttribute('position',new T.BufferAttribute(new Float32Array((this.model as GlassModel).plate.bondCount*12),3).setUsage(T.DynamicDrawUsage));this.cracks=new T.LineSegments(edges,this.own(new T.LineBasicMaterial({color:'#e9f6f2',transparent:true,opacity:.7})));this.cracks.frustumCulled=false;this.rig.add(this.cracks);}
+    this.matrices=new Float32Array(16*this.model.pieces.length);
+    if(glass){const edges=new T.BufferGeometry();edges.setAttribute('position',new T.BufferAttribute(new Float32Array((this.model as GlassModel).mesh.facetCount*12),3).setUsage(T.DynamicDrawUsage));this.cracks=new T.LineSegments(edges,this.own(new T.LineBasicMaterial({color:'#e9f6f2',transparent:true,opacity:.7})));this.cracks.frustumCulled=false;this.rig.add(this.cracks);}
   }
   update(f:LabFrame):void {
     this.invalidate();
@@ -342,9 +344,10 @@ export class MaterialLabWorld {
     if(m.id==='glass'){
       this.actuator.rotation.x=-f.actuator;const fractured=f.damage.some(d=>d>0);
       if(this.intactPane)this.intactPane.visible=!fractured;this.specimen!.visible=fractured;if(this.cracks)this.cracks.visible=fractured;
-      if(!fractured&&this.intactPane&&this.paneRest){
-        const plate=(m as GlassModel).plate,p=this.intactPane.geometry.getAttribute('position'),rest=this.paneRest;
-        for(let k=0;k<p.count;k++){const i=Math.round((rest[3*k]+(m as GlassModel).panelWidth/2)/plate.hx),j=Math.round((rest[3*k+1]+(m as GlassModel).panelHeight/2)/plate.hy);p.setZ(k,rest[3*k+2]+(f.positions[3*(j*plate.nx+i)+2]||0));}
+      if(!fractured&&this.intactPane&&this.paneRest&&this.paneCells){
+        // A cell's pose is its centroid's deflection w and slopes (rotation [w_y, -w_x, 0]): z = w + w_x dx + w_y dy.
+        const g=m as GlassModel,p=this.intactPane.geometry.getAttribute('position'),rest=this.paneRest,cells=this.paneCells;
+        for(let k=0;k<p.count;k++){const c=cells[k],dx=rest[3*k]-g.mesh.cx[c],dy=rest[3*k+1]+g.panelCenterY-g.mesh.cy[c];p.setZ(k,rest[3*k+2]+(f.positions[3*c+2]||0)-f.rotations[3*c+1]*dx+f.rotations[3*c]*dy);}
         p.needsUpdate=true;this.intactPane.geometry.computeVertexNormals();
       }
       // The intact pane is a separate mesh. Build fragment poses only when visible,
@@ -363,16 +366,22 @@ export class MaterialLabWorld {
   private updatePieces(f:LabFrame,glass:boolean):void {
     const g=this.specimen!.geometry,positions=g.getAttribute('position');let edgeCount=0;const edges=this.cracks?.geometry.getAttribute('position');
     for(let i=0;i<this.model.pieces.length;i++){
-      this.dummy.position.fromArray(f.positions,i*3);this.dummy.rotation.set(f.rotations[i*3],f.rotations[i*3+1],f.rotations[i*3+2]);this.dummy.scale.set(1,1,1);this.dummy.updateMatrix();const e=this.dummy.matrix.elements;
+      this.dummy.position.fromArray(f.positions,i*3);this.dummy.rotation.set(f.rotations[i*3],f.rotations[i*3+1],f.rotations[i*3+2]);this.dummy.scale.set(1,1,1);this.dummy.updateMatrix();const e=this.dummy.matrix.elements;this.matrices.set(e,16*i);
       for(let j=this.ranges[i];j<this.ranges[i+1];j++){const x=this.localVertices[j*3],y=this.localVertices[j*3+1],z=this.localVertices[j*3+2];positions.setXYZ(j,e[0]*x+e[4]*y+e[8]*z+e[12],e[1]*x+e[5]*y+e[9]*z+e[13],e[2]*x+e[6]*y+e[10]*z+e[14]);}
     }
-    if(glass&&edges&&f.cracks){
-      // A broken bond is the edge two tiles share: the +x edge (corners 1, 2) or the +y edge (corners 2, 3) of its first node,
-      // drawn on both faces of that node's tile as it moves now.
-      const plate=(this.model as GlassModel).plate,xBonds=plate.cx*plate.ny,n=this.model.pieces[0].vertices.length,corner=(node:number,k:number,face:number)=>this.ranges[node]+(face?n+k:k);
-      for(let b=0;b<plate.bondCount;b++){
-        if(!f.cracks[b])continue;const [p]=plate.bondNodes(b),pair=b<xBonds?[1,2]:[2,3];
-        for(const face of [0,1])for(const k of pair){const j=corner(p,k,face);edges.setXYZ(edgeCount++,positions.getX(j),positions.getY(j),positions.getZ(j)+(face?.0015:-.0015));}
+    if(glass&&f.cracks){
+      // Cells of the crack network: the side wall of an edge is drawn only where the glass ends (the pane's edge or a broken
+      // facet); between intact neighbours it is collapsed to a point, so the unbroken pane shows no seams. A broken facet is
+      // drawn as a bright line on both faces of the cell that owns it (its first cell), as that cell moves now.
+      const model=this.model as GlassModel,mesh=model.mesh,t=model.thickness/2,M=this.matrices,at=(c:number,k:number,z:number,out:number[])=>{const v=model.pieces[c].vertices[k],e=16*c;out[0]=M[e]*v[0]+M[e+4]*v[1]+M[e+8]*z+M[e+12];out[1]=M[e+1]*v[0]+M[e+5]*v[1]+M[e+9]*z+M[e+13];out[2]=M[e+2]*v[0]+M[e+6]*v[1]+M[e+10]*z+M[e+14];};
+      for(let c=0;c<mesh.cellCount;c++){
+        const edgesOf=mesh.edgeFacet[c],n=edgesOf.length,wall=this.ranges[c]+6*(n-2);
+        for(let k=0;k<n;k++){const facet=edgesOf[k];if(facet<0||f.cracks[facet])continue;const j0=wall+6*k,x=positions.getX(j0),y=positions.getY(j0),z=positions.getZ(j0);for(let j=j0+1;j<j0+6;j++)positions.setXYZ(j,x,y,z);}
+      }
+      const p=[0,0,0];
+      if(edges)for(let e=0;e<mesh.facetCount;e++){
+        if(!f.cracks[e])continue;const c=mesh.facetCells[2*e],k=mesh.edgeFacet[c].indexOf(e),n=mesh.edgeFacet[c].length;
+        for(const z of [-t-.0015,t+.0015])for(const q of [k,(k+1)%n]){at(c,q,z,p);edges.setXYZ(edgeCount++,p[0],p[1],p[2]);}
       }
     }
     positions.needsUpdate=true;g.computeVertexNormals();if(edges&&this.cracks){edges.needsUpdate=true;this.cracks.geometry.setDrawRange(0,edgeCount);}
