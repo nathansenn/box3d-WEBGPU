@@ -2,7 +2,7 @@ import {
   FailureSimulation, FIXED_DT, STUDIO_CHECKPOINT_BACKEND, STUDIO_SCALED_CHECKPOINT_BACKEND, STUDIO_CANOPY_CONTACT_BACKEND, STUDIO_PRESS_SI_BACKEND, STUDIO_CANOPY_SI_BACKEND, STUDIO_SI_BRIDGE_BACKEND,
   type FailureEvent, type Snapshot, type StudioCheckpoint, type StudyId, type StudioBackend,
 } from '../studio/physics.ts';
-import { SiBridgeStudy } from '../studio/si-bridge-study.ts';
+import { SiBridgeStudy, SI_BRIDGE_CONDITIONS } from '../studio/si-bridge-study.ts';
 import { METALS, PRESS_TOOLS, type PressSettings } from '../studio/press-settings.ts';
 import {
   EngineError, finite, integer, onlyKeys, record, validateTickBatch,
@@ -56,7 +56,7 @@ export const STUDIO_SAMPLE_TICKS = 12;
 export const STUDIO_MAX_LIVE_LOANS = 3;
 
 /** For the SI bridge: targetLoad is the crowd in kN/m^2, wind the lateral load in kN/m, cuts the number of hangers cut. */
-export interface StudioControls { targetLoad?: number; strength?: number; wind?: number; damping?: number; cuts?: number }
+export interface StudioControls { targetLoad?: number; strength?: number; wind?: number; damping?: number; cuts?: number; condition?: string }
 export interface StudioCreateOptions {
   study: StudyId;
   /** A checkpoint restores its own numerical backend unless an explicit matching one is requested. */
@@ -107,13 +107,17 @@ export interface StudioStepResult extends StudioStepData { release(): void }
 
 export function validateStudioControls(value: unknown): StudioControls {
   const source = record(value, 'controls');
-  onlyKeys(source, ['targetLoad', 'strength', 'wind', 'damping', 'cuts'], 'controls');
+  onlyKeys(source, ['targetLoad', 'strength', 'wind', 'damping', 'cuts', 'condition'], 'controls');
   const out: StudioControls = {};
   if ('targetLoad' in source) out.targetLoad = finite(source.targetLoad, 'targetLoad', 0, 100);
   if ('strength' in source) out.strength = finite(source.strength, 'strength', .000001, 100);
   if ('wind' in source) out.wind = finite(source.wind, 'wind', -100, 100);
   if ('damping' in source) out.damping = finite(source.damping, 'damping', 0, 1);
   if ('cuts' in source) out.cuts = integer(source.cuts, 'cuts', 0, 12);
+  if ('condition' in source) {
+    if (typeof source.condition !== 'string' || !SI_BRIDGE_CONDITIONS.some(c => c.id === source.condition)) throw new EngineError('INVALID_PAYLOAD', 'Unknown bridge condition.');
+    out.condition = source.condition;
+  }
   return out;
 }
 
@@ -164,7 +168,7 @@ export function cloneStudioSnapshot(snapshot: Snapshot): Snapshot {
     ...snapshot, positions: snapshot.positions.slice(), strains: snapshot.strains.slice(), broken: snapshot.broken.slice(),
     response: { ...snapshot.response },
     ...(snapshot.press ? { press: { ...snapshot.press, settings: { ...snapshot.press.settings } } } : {}),
-    ...(snapshot.si ? { si: { ...snapshot.si, hangers: snapshot.si.hangers.slice() } } : {}),
+    ...(snapshot.si ? { si: { ...snapshot.si, hangers: snapshot.si.hangers.slice(), saddles: snapshot.si.saddles.slice() } } : {}),
   };
 }
 

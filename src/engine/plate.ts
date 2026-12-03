@@ -16,6 +16,10 @@ export interface PlateFracture {
   /** Membrane stiffness E t per unit width (N/m) of a layer bonded to the plate that bridges cracks (a laminate's interlayer, a wire mesh).
    * It acts on every bond as a string of that stiffness with the in-plane displacements neglected. Default 0: none. */
   tie?:number;
+  /** False: `advance` breaks no bond by itself (no strength check, no dicing); a caller that decides where the plate cracks
+   * (the glass lab's crack network) breaks bonds with `breakBonds` and reads the stress with `nodeMoments` and
+   * `nodeMembraneForces`. The bridging layer (`tie`) still acts. Default true. */
+  bonds?:boolean;
 }
 export interface PlateDefinition {
   /** Plate size [a, b] in m along x and y. */
@@ -146,8 +150,9 @@ export class PlateBody {
     const added=o.addedArealMass===undefined?0:finite(o.addedArealMass,'addedArealMass',0,1e6);
     this.massDamping=o.massDamping===undefined?0:finite(o.massDamping,'massDamping',0,1e6);
     if(o.fracture!==undefined){
-      const f=record(o.fracture,'plate.fracture');onlyKeys(f,['strength','prestress','dicingSpeed','tie'],'plate.fracture');
-      this.fracture={strength:finite(f.strength,'strength',1,1e12),prestress:f.prestress===undefined?0:finite(f.prestress,'prestress',0,1e12),dicingSpeed:f.dicingSpeed===undefined?0:finite(f.dicingSpeed,'dicingSpeed',0,1e5),tie:f.tie===undefined?0:finite(f.tie,'tie',0,1e12)};
+      const f=record(o.fracture,'plate.fracture');onlyKeys(f,['strength','prestress','dicingSpeed','tie','bonds'],'plate.fracture');
+      if(f.bonds!==undefined&&typeof f.bonds!=='boolean')throw payload('plate.fracture.bonds must be true or false.');
+      this.fracture={strength:finite(f.strength,'strength',1,1e12),prestress:f.prestress===undefined?0:finite(f.prestress,'prestress',0,1e12),dicingSpeed:f.dicingSpeed===undefined?0:finite(f.dicingSpeed,'dicingSpeed',0,1e5),tie:f.tie===undefined?0:finite(f.tie,'tie',0,1e12),bonds:f.bonds!==false};
     }else this.fracture=null;
     const N=this.nodeCount=this.nx*this.ny;this.bondCount=this.cx*this.ny+this.nx*this.cy;
     this.area=new Float64Array(N);this.mass=new Float64Array(N);this.w=new Float64Array(N);this.v=new Float64Array(N);this.force=new Float64Array(N);
@@ -764,21 +769,31 @@ export class PlateBody {
   }
   /** Breaks every intact bond whose mid-point principal surface stress, less the prestress, reaches the strength,
    * when that principal direction is within 45 degrees of the bond. With dicing, also every bond within reach of the front. */
+  /** Moments [Mxx, Myy, Mxy] of every active node into `out` (3 per node, N m/m), as `moments` computes them. */
+  nodeMoments(out:Float64Array,w:Float64Array=this.w):void {
+    if(out.length<3*this.nodeCount)throw payload('nodeMoments needs 3 numbers per node.');this.fillMoments(w,out);
+  }
+  /** Membrane forces [Nx, Ny, Nxy] at the nodes (N/m, the mean of the intact cells around each, from the last evaluation)
+   * into `out`; false (and `out` untouched) on a linear plate or one still flat. */
+  nodeMembraneForces(out:Float64Array):boolean {
+    if(!this.membrane||this.membraneFlat)return false;
+    if(out.length<3*this.nodeCount)throw payload('nodeMembraneForces needs 3 numbers per node.');
+    out.fill(0);const count=this.nodeCells??=new Uint8Array(this.nodeCount),C=this.cellForce!,nx=this.nx;count.fill(0);
+    for(let j=0;j<this.cy;j++)for(let i=0;i<this.cx;i++){
+      const cell=j*this.cx+i;if(!this.cellOn[cell])continue;const a=C[3*cell],b=C[3*cell+1],c=C[3*cell+2],n=j*nx+i;
+      for(let q=0;q<4;q++){const m=n+(q&1)+(q&2?nx:0);out[3*m]+=a;out[3*m+1]+=b;out[3*m+2]+=c;count[m]++;}
+    }
+    for(let n=0;n<this.nodeCount;n++)if(count[n]>1){const r=1/count[n];out[3*n]*=r;out[3*n+1]*=r;out[3*n+2]*=r;}
+    return true;
+  }
   checkFracture():number {
-    const F=this.fracture!,limit=F.strength+F.prestress,t2=this.thickness*this.thickness,list:number[]=[];
+    const F=this.fracture!;if(!F.bonds)return 0;
+    const limit=F.strength+F.prestress,t2=this.thickness*this.thickness,list:number[]=[];
     const M=this.momentWork??=new Float64Array(3*this.nodeCount);
     this.fillMoments(this.w,M);const xBonds=this.cx*this.ny;
     // Membrane forces at the nodes (the mean of the intact cells around each), from the evaluation of this step.
-    let NF:Float64Array|null=null;
-    if(this.membrane&&!this.membraneFlat){
-      NF=this.nodeForce??=new Float64Array(3*this.nodeCount);NF.fill(0);
-      const count=this.nodeCells??=new Uint8Array(this.nodeCount),C=this.cellForce!,nx=this.nx;count.fill(0);
-      for(let j=0;j<this.cy;j++)for(let i=0;i<this.cx;i++){
-        const cell=j*this.cx+i;if(!this.cellOn[cell])continue;const a=C[3*cell],b=C[3*cell+1],c=C[3*cell+2],n=j*nx+i;
-        for(let q=0;q<4;q++){const m=n+(q&1)+(q&2?nx:0);NF[3*m]+=a;NF[3*m+1]+=b;NF[3*m+2]+=c;count[m]++;}
-      }
-      for(let n=0;n<this.nodeCount;n++)if(count[n]>1){const r=1/count[n];NF[3*n]*=r;NF[3*n+1]*=r;NF[3*n+2]*=r;}
-    }
+    let NF:Float64Array|null=this.nodeForce??=new Float64Array(3*this.nodeCount);
+    if(!this.nodeMembraneForces(NF))NF=null;
     for(let b=0;b<this.bondCount;b++){
       if(this.broken[b])continue;
       let p:number,q:number;if(b<xBonds){p=Math.floor(b/this.cx)*this.nx+b%this.cx;q=p+1;}else{p=b-xBonds;q=p+this.nx;}

@@ -1,15 +1,19 @@
-// Glass impact lab in SI units: a Kirchhoff plate (src/engine/plate.ts) on six elastic clamp pads, struck by a
-// rigid pendulum, cracking where its surface bending stress reaches the glass's strength. See docs/STUDIO_MATERIAL_LABS.md.
-import {PlateBody,type PlateFragment} from '../../engine/plate';
+// Glass impact lab in SI units: a Kirchhoff plate (src/engine/plate.ts) on six elastic clamp pads, struck by a rigid
+// pendulum. The pane cracks along the facets of a crack network (glass-cracks.ts, a Voronoi tessellation graded round the
+// impact): a facet opens where the surface stress normal to it reaches the glass's strength, and a crack runs on, at up to
+// the terminal crack speed, while the stress intensity at its tip reaches the fracture toughness. Pieces no clamp holds
+// become Box3D rigid bodies. See docs/GLASS_CONTACT.md and docs/STUDIO_MATERIAL_LABS.md.
+import {PlateBody} from '../../engine/plate';
 import {materialProperty,contactPair} from '../../engine/materials';
 import {GLASS_RIG,glassBobPosition,glassBobTangent} from './glass-rig';
-import {LabModel,DT,random,type V3} from './lab-model';
+import {LabModel,DT,type V3} from './lab-model';
 import {GlassFragmentWorld,eulerQuaternion,tilePrism,boxPrism,prismOverlap,nearestOnTile,widenOutline,padColliders,HELD_MARGIN,FRAGMENT_MARGIN,type FragmentRelease} from './glass-fragments';
+import {CrackTessellation,CrackNetwork,CRACK_CELLS} from './glass-cracks';
 import type {NativeWorldPool} from '../../engine/native-world';
 import type {LabSettings} from './catalog';
 
 const G=9.81;
-/** Grid of the plate: 0.1 m cells over the 2.6 m x 2.0 m pane. */
+/** Grid of the plate: 0.1 m cells over the 2.6 m x 2.0 m pane. It carries the mechanics; the cracks run on the crack network. */
 export const GLASS_CELLS:[number,number]=[26,20];
 /** Refinement around the impact: the 0.1 m cells within `half` of the point the bob strikes (the pane's mid-height, at the
  * impact x) are split `factor` times in each direction, through the whole pane along both grid lines (a graded tensor grid,
@@ -41,8 +45,27 @@ export const WIRE={diameter:.46e-3,pitch:12.7e-3};
 export const DICING_SPEED=1466;
 /** Fragments in a 50 mm x 50 mm square per MPa of surface compression, thin toughened glass: 0.8 to 1.2 (Efferz et al. 2024, Glass Struct. Eng.). */
 export const FRAGMENTS_PER_MPA=1;
+/** Largest speed of a crack tip, m/s. The terminal crack velocity of soda-lime-silicate window glass is about 1500 m/s
+ * (a fractography review, J. Fail. Anal. Prev. 2011, doi 10.1007/s11668-011-9432-5, as quoted by a search; the paper was not
+ * opened); the lab takes the measured speed of toughened glass's fragmentation front (DICING_SPEED), which is crack growth at
+ * that terminal speed. */
+export const CRACK_SPEED=DICING_SPEED;
+/** A running crack branches when its stress intensity reaches this many times the toughness: dynamic fracture of soda-lime
+ * glass bifurcated "when the effective stress intensity factor reached twice its value at initiation" (an Auburn University
+ * dissertation, etd.auburn.edu handle 10415/8444, as quoted by a search; not opened: unverified). */
+export const CRACK_BRANCHING=2;
+/** A crack of one cell's length (CRACK_CELLS.minCell, l) starting at the edge of a hole in a bent plate: its stress
+ * intensity is that of an edge crack, 1.12, in the hole's concentrated stress, k_t sigma, so K = F 1.12 k_t sigma sqrt(pi l),
+ * the K of a crack of length (1.12 k_t)^2 l in the plain stress, m. k_t = (5 + 3 nu) / (3 + nu) = 1.77 is the stress
+ * concentration at a circular hole in a plate under bending (classical plate theory; quoted from memory, not from an opened
+ * source: unverified). The short-crack form (not the hole's radius) keeps it from growing with the hole. */
+export const NOTCH=(1.12*(5+3*.23)/(3+.23))**2*CRACK_CELLS.minCell;
+/** How long after the latest break the plate keeps the short steps of running cracks, s. */
+const RUNNING=1e-3;
 /** Rubber of the clamp pads (natural rubber, library) and their geometry from the rig: 24 mm thick, 210 mm tall, 55 mm over the pane edge. */
 const PAD={thickness:.024,height:.21,overlap:.055};
+/** Heights of the pads' centres, m (on both edges, x = +-1.32 m). */
+const PAD_Y=[1.6,2.45,3.3];
 /** A fragment whose collision hulls overlap a clamp's (pad or held glass) by more than this at release starts inside it, m (a
  * rounding tolerance): it collides with the clamps only once clear of them. A shard released along a crack does, through the
  * outline margins. */
@@ -54,26 +77,38 @@ export interface GlassSpec {
   name:string;library:string;youngModulus:number;poissonRatio:number;density:number;
   /** Surface tensile strength in bending, Pa, and residual surface compression, Pa. */
   strength:number;prestress:number;
+  /** Fracture toughness K_Ic, Pa m^0.5: a crack runs where the stress intensity at its tip reaches it. */
+  toughness:number;
   /** Membrane E t of a layer that bridges cracks, N/m, and its extra mass per area. */
   tie:number;addedArealMass:number;dicing:boolean;notes:string;
 }
 /** SI properties of each Studio glass profile, from src/engine/materials.ts. */
 export function glassSpec(material:string):GlassSpec {
   const p=(id:string,k:Parameters<typeof materialProperty>[1])=>materialProperty(id,k);
-  const soda=(name:string,notes:string,extra:Partial<GlassSpec>={}):GlassSpec=>({name,library:'soda-lime-glass',youngModulus:p('soda-lime-glass','youngModulus'),poissonRatio:p('soda-lime-glass','poissonRatio'),density:p('soda-lime-glass','density'),strength:p('soda-lime-glass','flexuralStrength'),prestress:0,tie:0,addedArealMass:0,dicing:false,notes,...extra});
+  // The library gives K_Ic for soda-lime glass only; borosilicate and PMMA take it too (unverified for them).
+  const toughness=p('soda-lime-glass','fractureToughness');
+  const soda=(name:string,notes:string,extra:Partial<GlassSpec>={}):GlassSpec=>({name,library:'soda-lime-glass',youngModulus:p('soda-lime-glass','youngModulus'),poissonRatio:p('soda-lime-glass','poissonRatio'),density:p('soda-lime-glass','density'),strength:p('soda-lime-glass','flexuralStrength'),prestress:0,toughness,tie:0,addedArealMass:0,dicing:false,notes,...extra});
   switch(material){
     case 'tempered':return soda('Thermally toughened soda-lime','Surface compression = toughened minus annealed flexural strength of the same sheet; dicing front after the first crack.',{library:'soda-lime-glass-toughened',prestress:p('soda-lime-glass-toughened','flexuralStrength')-p('soda-lime-glass','flexuralStrength'),dicing:true});
     case 'laminated':return soda('Laminated annealed soda-lime with 0.76 mm PVB','Plies bend as one section before breaking; after it the PVB membrane bridges every crack.',{tie:p('pvb-interlayer','youngModulus')*PVB_THICKNESS,addedArealMass:p('pvb-interlayer','density')*PVB_THICKNESS});
     case 'wired':return soda('Annealed soda-lime with a steel wire mesh','The wire mesh bridges cracks as a membrane; mesh geometry unverified.',{tie:p('structural-steel-s235','youngModulus')*Math.PI*WIRE.diameter**2/4/WIRE.pitch});
-    case 'borosilicate':return {name:'Borosilicate (BOROFLOAT 33)',library:'borosilicate-glass',youngModulus:p('borosilicate-glass','youngModulus'),poissonRatio:p('borosilicate-glass','poissonRatio'),density:p('borosilicate-glass','density'),strength:p('borosilicate-glass','flexuralStrength'),prestress:0,tie:0,addedArealMass:0,dicing:false,notes:'Datasheet bending strength 25 MPa.'};
-    case 'acrylic':return {name:'Cast acrylic (PMMA)',library:'pmma',youngModulus:p('pmma','youngModulus'),poissonRatio:p('pmma','poissonRatio'),density:p('pmma','density'),strength:p('pmma','flexuralStrength'),prestress:0,tie:0,addedArealMass:0,dicing:false,notes:'Short-term modulus at 23 °C; treated as brittle at its flexural strength.'};
+    case 'borosilicate':return {name:'Borosilicate (BOROFLOAT 33)',library:'borosilicate-glass',youngModulus:p('borosilicate-glass','youngModulus'),poissonRatio:p('borosilicate-glass','poissonRatio'),density:p('borosilicate-glass','density'),strength:p('borosilicate-glass','flexuralStrength'),prestress:0,toughness,tie:0,addedArealMass:0,dicing:false,notes:'Datasheet bending strength 25 MPa.'};
+    case 'acrylic':return {name:'Cast acrylic (PMMA)',library:'pmma',youngModulus:p('pmma','youngModulus'),poissonRatio:p('pmma','poissonRatio'),density:p('pmma','density'),strength:p('pmma','flexuralStrength'),prestress:0,toughness,tie:0,addedArealMass:0,dicing:false,notes:'Short-term modulus at 23 °C; treated as brittle at its flexural strength.'};
     case 'frosted':return soda('Annealed soda-lime, frosted','The surface finish is drawn only: its effect on strength is not modelled.');
     case 'tinted':return soda('Annealed soda-lime, bronze tint','Tint does not change the mechanics.');
     default:return soda('Annealed soda-lime','Flexural strength of annealed sheet, 41 MPa.');
   }
 }
 
-interface RigidFragment {reach:number;nodes:Uint32Array;mass:number;x:V3;v:V3;q:[number,number,number,number];w:V3;inertia:V3;offsets:Float64Array;corners:Float64Array;resting:number;
+
+/** A piece of glass cut loose: the cells of the crack network it holds, the plate nodes that lay in them, and its rigid state. */
+interface RigidFragment {reach:number;cells:Uint32Array;nodes:Uint32Array;mass:number;x:V3;v:V3;q:[number,number,number,number];w:V3;
+  /** Principal-axis approximation (the diagonal) for the fallback stepping, and the full tensor [Ixx, Iyy, Izz, Ixy, Ixz, Iyz]. */
+  inertia:V3;tensor:[number,number,number,number,number,number];
+  /** Plate's angular momentum about the centre at release (N m s). */
+  momentum:V3;
+  /** Per cell: its centroid relative to the centre (3 numbers); its outline relative to the centre (3 per corner); every corner. */
+  offsets:Float64Array;outlines:Float64Array[];corners:Float64Array;resting:number;
   /** Index of its body in the Box3D fragment world, or -1 (the fragment is stepped here, without contacts between pieces). */
   body:number;}
 const rotate=(q:number[],x:number,y:number,z:number,out:number[]|Float64Array,o=0)=>{
@@ -87,7 +122,7 @@ const euler=(q:number[],out:Float32Array,o:number)=>{
   if(Math.abs(m13)<.9999999){out[o]=Math.atan2(-m23,m33);out[o+2]=Math.atan2(-m12,m11);}else{out[o]=Math.atan2(m32,m22);out[o+2]=0;}
 };
 
-/** World inverse inertia of a fragment applied to a vector (body principal axes are the plate axes). */
+/** World inverse inertia of a fragment applied to a vector (the fallback stepping takes the plate axes as principal axes). */
 function inverseInertia(f:RigidFragment,x:number,y:number,z:number,out:number[]):void {
   const [qx,qy,qz,qw]=f.q,b=[0,0,0];rotate([-qx,-qy,-qz,qw],x,y,z,b);rotate(f.q,b[0]/f.inertia[0],b[1]/f.inertia[1],b[2]/f.inertia[2],out);
 }
@@ -108,15 +143,45 @@ function solve3(a:number[],b:number[]):[number,number,number] {
   const c11=m00*m22-m02*m02,c12=m01*m02-m00*m12,c22=m00*m11-m01*m01;
   return [(c00*b[0]+c01*b[1]+c02*b[2])/det,(c01*b[0]+c11*b[1]+c12*b[2])/det,(c02*b[0]+c12*b[1]+c22*b[2])/det];
 }
+/** True when segments ab and cd cross or touch (not when they are collinear). */
+function segmentsCross(ax:number,ay:number,bx:number,by:number,cx:number,cy:number,dx:number,dy:number):boolean {
+  const o=(px:number,py:number,qx:number,qy:number,rx:number,ry:number)=>(qx-px)*(ry-py)-(qy-py)*(rx-px);
+  const d1=o(cx,cy,dx,dy,ax,ay),d2=o(cx,cy,dx,dy,bx,by),d3=o(ax,ay,bx,by,cx,cy),d4=o(ax,ay,bx,by,dx,dy);
+  if(d1===0&&d2===0)return false;return d1*d2<=0&&d3*d4<=0;
+}
+/** Area of a convex polygon (x, y pairs) clipped to the rectangle [x0, x1] x [y0, y1], m^2. */
+function clippedArea(poly:Float64Array,x0:number,x1:number,y0:number,y1:number):number {
+  let xs:number[]=[],ys:number[]=[];for(let k=0;k<poly.length;k+=2){xs.push(poly[k]);ys.push(poly[k+1]);}
+  for(const [ax,ay,s] of [[1,0,-x0],[-1,0,x1],[0,1,-y0],[0,-1,y1]] as const){
+    const ox:number[]=[],oy:number[]=[],f=(k:number)=>ax*xs[k]+ay*ys[k]+s;
+    for(let k=0;k<xs.length;k++){const q=(k+1)%xs.length,a=f(k),b=f(q);if(a>=0){ox.push(xs[k]);oy.push(ys[k]);}if((a>=0)!==(b>=0)){const t=a/(a-b);ox.push(xs[k]+t*(xs[q]-xs[k]));oy.push(ys[k]+t*(ys[q]-ys[k]));}}
+    xs=ox;ys=oy;if(xs.length<3)return 0;
+  }
+  let A=0;for(let k=0;k<xs.length;k++){const q=(k+1)%xs.length;A+=xs[k]*ys[q]-xs[q]*ys[k];}return A/2;
+}
+/** Interleaves the bits of two 16-bit numbers (a Morton code), to sort cells along a space-filling curve. */
+function morton(x:number,y:number):number {let m=0;for(let b=0;b<16;b++){m+=((x>>b)&1)*2**(2*b)+((y>>b)&1)*2**(2*b+1);}return m;}
+
 /** The pendulum is one rotation about the pivot (inertia m (L^2 + offset^2 + 2/5 R^2), a solid bob). It touches the
- * plate's nodes through penalty springs on the sphere surface; the springs enter the plate's stability limit. */
+ * plate's nodes through penalty springs on the sphere surface; the springs enter the plate's stability limit. The pane is
+ * drawn, cracked and released as the cells of a crack network (glass-cracks.ts); the plate's grid only carries the mechanics. */
 export class GlassModel extends LabModel {
   readonly spec:GlassSpec;readonly plate:PlateBody;readonly thickness:number;
   readonly impactX:number;readonly panelWidth=GLASS_RIG.panelWidth;readonly panelHeight=GLASS_RIG.panelHeight;readonly panelCenterY=GLASS_RIG.panelCenterY;
   readonly pendulumMass:number;readonly pendulumInertia:number;readonly impactEnergy:number;
   readonly contactStiffness:Float64Array;readonly supportNodes:Uint32Array;
+  /** The crack network: its cells are the drawn pieces (`pieces[c]` is cell c), its facets the possible cracks. */
+  readonly mesh:CrackTessellation;readonly cracks:CrackNetwork;
+  /** The cell each plate node lies in; 1 for cells that have left the plate; 1 for cells a clamp pad presses. */
+  readonly cellOfNode:Int32Array;readonly gone:Uint8Array;readonly clamped:Uint8Array;
+  /** Deflection (m), velocity (m/s) and slopes of each cell still in the plate, from the plate's nodes around its centroid. */
+  readonly cellW:Float64Array;readonly cellV:Float64Array;readonly cellGx:Float64Array;readonly cellGy:Float64Array;
   angle:number;speed=0;
   peakForce=0;peakStress=0;force=0;throwDistance=0;retained=1;fragments:RigidFragment[]=[];fragmentCount=1;substeps=0;
+  /** Cells let go because the plate holds none of their nodes in bending (a ligament narrower than its grid). */
+  ligaments=0;
+  /** Plate nodes taken out of the plate because nothing in it held them while their cell stays pressed by a pad. */
+  strays=0;
   /** The Box3D world of the released fragments (`options.fragments`), or null: fragments fall on their own (no contact
    * between them or with the frame). */
   readonly rigid:GlassFragmentWorld|null;
@@ -129,13 +194,23 @@ export class GlassModel extends LabModel {
    * value, and the largest angular momentum of the pendulum about its pivot (I |speed|, N m s), to judge its size. */
   bobImpulse={net:0,total:0,largest:0};
   /** Fragments handed off in this tick, waiting for their Box3D bodies (made once every piece of the tick has left the plate). */
-  private pending:{fragment:RigidFragment;piece:PlateFragment}[]=[];
-  /** Held tiles that followed the plate in the last tick (nodes near a fragment), by node; and the pane's largest deflection. */
+  private pending:RigidFragment[]=[];
+  /** Held cells that followed the plate in the last tick (cells near a fragment). */
   private near=new Uint8Array(0);private nearNext=new Uint8Array(0);
   /** Fragments moved out of the bob at release (their flat tiles cut the sphere where the bob pressed the glass) and the
    * largest such move, m; fragments released inside a clamp. */
   releaseShift={count:0,largest:0};startedInClamp=0;
-  private friction:number;private touching:number[]=[];private bonds=0;private checked=0;private tile:{x:number;y:number}[];
+  private friction:number;private touching:number[]=[];private cracked=false;
+  /** Per cell: the 4 grid nodes around its centroid and their bilinear weights, and per node the facets the line from the
+   * centroid to it crosses (a broken one cuts the node off). Per facet: the 4 nodes around its midpoint and weights; the plate
+   * bonds it crosses. */
+  private cellNodes:Int32Array;private cellWeights:Float64Array;private cellBlock:Int32Array[];
+  private facetNodes:Int32Array;private facetWeights:Float64Array;private facetBonds:Int32Array[];
+  /** Plate step while cracks run: the smallest cell spacing over the crack speed, s. */
+  private readonly crackStep:number;
+  /** 1 for plate nodes on a crack's flank (a bond of theirs is broken). */
+  private flank:Uint8Array;
+  private moments:Float64Array;private membrane:Float64Array;private largestCell=0;
   /** `refine`: a finer grid around the impact (GlassRefinement); default none. */
   readonly refine:GlassRefinement|null;
   /** `cells`: the plate's grid (default GLASS_CELLS, 0.1 m). `membrane: false`: the linear Kirchhoff plate of the first version.
@@ -147,13 +222,14 @@ export class GlassModel extends LabModel {
     if(this.refine&&options.cells)throw new Error('A refined glass grid takes no cells.');
     const lines=this.refine?glassLines(this.refine,this.impactX+r.panelWidth/2,r.panelHeight/2):undefined;
     const cells:[number,number]=lines?[lines.x.length-1,lines.y.length-1]:options.cells??GLASS_CELLS;
+    // The plate breaks no bond by itself: the crack network decides where it cracks (crack()).
     this.plate=new PlateBody({size:[r.panelWidth,r.panelHeight],cells,membrane:options.membrane??true,thickness:this.thickness,origin:[-r.panelWidth/2,r.panelCenterY-r.panelHeight/2],
       ...(lines?{lines,implicitCells:IMPLICIT_CELLS}:{}),material:{youngModulus:spec.youngModulus,poissonRatio:spec.poissonRatio,density:spec.density},addedArealMass:spec.addedArealMass,massDamping:PLATE_DAMPING,
-      fracture:{strength:spec.strength,prestress:spec.prestress,dicingSpeed:spec.dicing?DICING_SPEED:0,tie:spec.tie}});
+      fracture:{strength:spec.strength,prestress:spec.prestress,tie:spec.tie,bonds:false}});
     const plate=this.plate,pads:number[]=[];
     // Rubber pads on both faces at x = +-1.32 m, y = 1.6, 2.45, 3.3 m: two springs E A / t in parallel per pad, shared by the nodes under it.
     const padStiffness=2*materialProperty('natural-rubber','youngModulus')*PAD.overlap*PAD.height/PAD.thickness*s.damping;
-    for(const sx of [-1,1])for(const y of [1.6,2.45,3.3]){
+    for(const sx of [-1,1])for(const y of PAD_Y){
       const nodes=plate.selectNodes((x,yy)=>sx*x>=r.panelWidth/2-PAD.overlap-1e-9&&Math.abs(yy-y)<=PAD.height/2+1e-9);
       plate.addSupport(nodes,padStiffness/nodes.length);pads.push(...nodes);
       // The pads also resist rotation of the clamped strip: two rubber faces as a Winkler bed, k = 2 E H b^3 / (12 t) per pad,
@@ -181,41 +257,63 @@ export class GlassModel extends LabModel {
     this.impactEnergy=s.load*G*s.rate;
     // The library has no glass-on-steel friction; fragments slide with glass-on-glass kinetic friction.
     this.friction=contactPair('soda-lime-glass','soda-lime-glass').kineticFriction??0;
-    // Tiles: each node owns the cell around it; inner corners are moved at random so the cracks read as glass.
-    const rng=random(s.seed),cx=cells[0],cy=cells[1],hx=plate.hx,hy=plate.hy,x0=plate.origin[0],y0=plate.origin[1],X=plate.xs,Y=plate.ys;
-    const corner=new Float64Array((cx+2)*(cy+2)*2);
-    for(let j=0;j<=cy+1;j++)for(let i=0;i<=cx+1;i++){
-      const k=2*(j*(cx+2)+i),edgeX=i===0||i===cx+1,edgeY=j===0||j===cy+1;
-      if(!lines){
-        corner[k]=Math.min(x0+cx*hx,Math.max(x0,x0+(i-.5)*hx+(edgeX?0:(rng()-.5)*.55*hx)));
-        corner[k+1]=Math.min(y0+cy*hy,Math.max(y0,y0+(j-.5)*hy+(edgeY?0:(rng()-.5)*.55*hy)));
-      }else{
-        // Corners between node lines, moved by up to 0.275 of the smaller neighbouring cell.
-        const w=edgeX?0:Math.min(plate.dx[i-1],i<cx?plate.dx[i]:Infinity,i>1?plate.dx[i-2]:Infinity),h=edgeY?0:Math.min(plate.dy[j-1],j<cy?plate.dy[j]:Infinity,j>1?plate.dy[j-2]:Infinity);
-        const cxm=i===0?X[0]:i===cx+1?X[cx]:.5*(X[i-1]+X[i]),cym=j===0?Y[0]:j===cy+1?Y[cy]:.5*(Y[j-1]+Y[j]);
-        corner[k]=x0+cxm+(edgeX?0:(rng()-.5)*.55*w);corner[k+1]=y0+cym+(edgeY?0:(rng()-.5)*.55*h);
+    // The crack network: Voronoi cells round the impact (the pane's mid-height at the impact x), seeded by the specimen seed.
+    const x0=-r.panelWidth/2,y0=r.panelCenterY-r.panelHeight/2,nu=spec.poissonRatio;
+    const mesh=this.mesh=new CrackTessellation({width:r.panelWidth,height:r.panelHeight,origin:[x0,y0],impact:[this.impactX,r.panelCenterY],seed:s.seed,
+      // On the refined grid the cells near the impact shrink with the plate's cells (they should not be finer than the mechanics).
+      ...(this.refine?{cells:{minCell:CRACK_CELLS.minCell/this.refine.factor}}:{})});
+    this.cracks=new CrackNetwork(mesh,{strength:spec.strength,prestress:spec.prestress,toughness:spec.toughness,bendingFactor:(1+nu)/(3+nu),speed:CRACK_SPEED,branch:CRACK_BRANCHING,dicingSpeed:spec.dicing?DICING_SPEED:0,shield:this.refine?CRACK_CELLS.minCell/this.refine.factor:CRACK_CELLS.minCell});
+    const C=mesh.cellCount,F=mesh.facetCount;this.crackStep=(this.refine?CRACK_CELLS.minCell/this.refine.factor:CRACK_CELLS.minCell)/CRACK_SPEED;
+    this.gone=new Uint8Array(C);this.clamped=new Uint8Array(C);this.cellW=new Float64Array(C);this.cellV=new Float64Array(C);this.cellGx=new Float64Array(C);this.cellGy=new Float64Array(C);
+    this.allocate(C);
+    for(let c=0;c<C;c++){
+      const poly=mesh.polygons[c],cx=mesh.cx[c],cy=mesh.cy[c],vertices:V3[]=[];
+      for(let k=0;k<poly.length;k+=2)vertices.push([poly[k]-cx,poly[k+1]-cy,0]);
+      const radius=Math.max(...vertices.map(v=>Math.hypot(v[0],v[1])));this.largestCell=Math.max(this.largestCell,radius);
+      this.pieces.push({center:[cx,cy,0],vertices,radius});this.frame.positions.set([cx,cy,0],3*c);
+      // A cell is clamped when a pad presses part of it.
+      for(const sx of [-1,1])for(const y of PAD_Y){const a=sx<0?x0:-x0-PAD.overlap,b=sx<0?x0+PAD.overlap:-x0;if(clippedArea(poly,a,b,y-PAD.height/2,y+PAD.height/2)>1e-6)this.clamped[c]=1;}
+    }
+    // Where each node, cell centroid and facet midpoint lies in the plate's grid.
+    const below=(lines:Float64Array,v:number)=>{let lo=0,hi=lines.length-2;if(v<=lines[0])return 0;while(lo<hi){const m=(lo+hi+1)>>1;if(lines[m]<=v)lo=m;else hi=m-1;}return lo;};
+    const locate=(x:number,y:number,nodes:Int32Array,weights:Float64Array,at:number)=>{
+      const i=below(plate.xs,x-x0),j=below(plate.ys,y-y0),t=Math.max(0,Math.min(1,(x-x0-plate.xs[i])/plate.dx[i])),u=Math.max(0,Math.min(1,(y-y0-plate.ys[j])/plate.dy[j])),n=j*plate.nx+i;
+      nodes[at]=n;nodes[at+1]=n+1;nodes[at+2]=n+plate.nx;nodes[at+3]=n+plate.nx+1;weights[at]=(1-t)*(1-u);weights[at+1]=t*(1-u);weights[at+2]=(1-t)*u;weights[at+3]=t*u;
+    };
+    this.cellOfNode=new Int32Array(plate.nodeCount);for(let n=0;n<plate.nodeCount;n++)this.cellOfNode[n]=mesh.cellAt(plate.x(n),plate.y(n));
+    this.cellNodes=new Int32Array(4*C);this.cellWeights=new Float64Array(4*C);this.cellBlock=[];
+    for(let c=0;c<C;c++){
+      const cx=mesh.cx[c],cy=mesh.cy[c];locate(cx,cy,this.cellNodes,this.cellWeights,4*c);
+      const near=new Set<number>();mesh.cellsNear(cx,cy,.5,k=>{for(const f of mesh.edgeFacet[k])if(f>=0)near.add(f);});
+      for(let k=0;k<4;k++){
+        const n=this.cellNodes[4*c+k],nx=plate.x(n),ny=plate.y(n),list:number[]=[];
+        for(const f of near){const P=mesh.facetPoints;if(segmentsCross(cx,cy,nx,ny,P[4*f],P[4*f+1],P[4*f+2],P[4*f+3]))list.push(f);}
+        this.cellBlock.push(Int32Array.from(list));
       }
     }
-    this.tile=[];this.allocate(plate.nodeCount);
-    for(let n=0;n<plate.nodeCount;n++){
-      const i=n%plate.nx,j=Math.floor(n/plate.nx),X=plate.x(n),Y=plate.y(n),at=(a:number,b:number):V3=>{const k=2*(b*(cx+2)+a);return [corner[k]-X,corner[k+1]-Y,0];};
-      const vertices=[at(i,j),at(i+1,j),at(i+1,j+1),at(i,j+1)];
-      this.pieces.push({center:[X,Y,0],vertices,radius:Math.max(...vertices.map(v=>Math.hypot(v[0],v[1])))});this.tile.push({x:X,y:Y});
-      this.frame.positions.set([X,Y,0],n*3);
+    this.facetNodes=new Int32Array(4*F);this.facetWeights=new Float64Array(4*F);this.facetBonds=[];
+    for(let f=0;f<F;f++){
+      const P=mesh.facetPoints,ax=P[4*f],ay=P[4*f+1],bx=P[4*f+2],by=P[4*f+3];locate(mesh.facetMid[2*f],mesh.facetMid[2*f+1],this.facetNodes,this.facetWeights,4*f);
+      const i0=below(plate.xs,Math.min(ax,bx)-x0),i1=Math.min(plate.cx,below(plate.xs,Math.max(ax,bx)-x0)+1),j0=below(plate.ys,Math.min(ay,by)-y0),j1=Math.min(plate.cy,below(plate.ys,Math.max(ay,by)-y0)+1),list:number[]=[];
+      for(let j=j0;j<=j1;j++)for(let i=i0;i<=i1;i++){
+        const X=x0+plate.xs[i],Y=y0+plate.ys[j];
+        if(i<plate.cx&&segmentsCross(ax,ay,bx,by,X,Y,x0+plate.xs[i+1],Y))list.push(plate.bondX(i,j));
+        if(j<plate.cy&&segmentsCross(ax,ay,bx,by,X,Y,X,y0+plate.ys[j+1]))list.push(plate.bondY(i,j));
+      }
+      this.facetBonds.push(Int32Array.from(list));
     }
-    this.frame.cracks=new Uint8Array(plate.bondCount);this.frame.actuator=this.angle;
+    this.flank=new Uint8Array(plate.nodeCount);this.moments=new Float64Array(3*plate.nodeCount);this.membrane=new Float64Array(3*plate.nodeCount);
+    this.frame.cracks=new Uint8Array(F);this.frame.actuator=this.angle;
     this.rigid=options.fragments?new GlassFragmentWorld(options.fragments,this.thickness):null;
     this.sync();
   }
   /** Frees the Box3D world of the fragments (the model can still be read, not stepped further with contacts). */
   dispose():void {this.rigid?.destroy();}
   get bob():V3 {return glassBobPosition(this.angle,this.impactX);}
-  /** The size of the cell a node stands for, as a lamina for the fragments' inertia: the mean cell size, or on a refined grid
-   * the node's own strip widths with the edge nodes' half strips doubled. */
-  private cell(n:number):[number,number] {
-    const plate=this.plate;if(!this.refine)return [plate.hx,plate.hy];
-    const i=n%plate.nx,j=Math.floor(n/plate.nx);return [plate.dualX(i)*(i===0||i===plate.cx?2:1),plate.dualY(j)*(j===0||j===plate.cy?2:1)];
-  }
+  /** Kinetic energy of the pendulum, J. */
+  get pendulumEnergy():number {return .5*this.pendulumInertia*this.speed*this.speed;}
+  /** For each edge of cell c (corner k to k + 1), the facet of the crack network there, or -1 on the pane's edge. */
+  cellEdges(c:number):Int32Array {return this.mesh.edgeFacet[c];}
   /** Contact of the bob with the plate nodes: forces into plate.force; returns the generalized force on the pendulum. */
   private contact():number {
     const plate=this.plate,c=this.bob,R=GLASS_RIG.bobRadius+this.thickness/2,t=glassBobTangent(this.angle),bobVelocity=t.map(x=>x*this.speed);let total=0;
@@ -252,9 +350,9 @@ export class GlassModel extends LabModel {
     if(!Number.isFinite(dt)||dt<=0||dt>.25)throw new Error('Glass step must be in (0, 0.25] seconds');
     // Equal sub-steps: symplectic Euler gains energy when its step length changes from one step to the next,
     // so the step is set once per tick and only shortened (for the rest of the tick) when a crack lowers the limit.
-    const plate=this.plate,start=this.frame.time,angle0=this.angle;this.reach(dt);let left=dt,h=dt/Math.ceil(dt/(.9*plate.stableTimeStep()));
+    const plate=this.plate,start=this.frame.time,angle0=this.angle;this.reach(dt);let left=dt,h=dt/Math.ceil(dt/this.stepLimit());
     while(left>1e-12){
-      if(h>.9*plate.stableTimeStep())h=left/Math.ceil(left/(.9*plate.stableTimeStep()));
+      if(h>this.stepLimit())h=left/Math.ceil(left/this.stepLimit());
       h=Math.min(h,left);
       const tangent=glassBobTangent(this.angle);
       // Gravity on the bob: potential m g y(angle), so the generalized force is -m g dy/dangle.
@@ -266,8 +364,9 @@ export class GlassModel extends LabModel {
         // The step is chosen from the stiffness of the last evaluation; if this one finds the plate stiffer (a membrane
         // tightening within a step), the plate refuses the step without changing its state, and the rest of the tick is
         // split again from the new limit.
-        try{this.bonds+=plate.advance(h);}
-        catch(error){if((error as {code?:string}).code!=='UNSTABLE_TIME_STEP')throw error;h=left/Math.ceil(left/(.9*plate.stableTimeStep()));continue;}
+        try{plate.advance(h);}
+        catch(error){if((error as {code?:string}).code!=='UNSTABLE_TIME_STEP')throw error;h=left/Math.ceil(left/this.stepLimit());continue;}
+        if(this.crack())this.cracked=true;
       }
       this.substeps++;
       // The dashpots' force is the one the plate saw over the step, from the nodes' new velocities.
@@ -277,123 +376,245 @@ export class GlassModel extends LabModel {
       left-=h;this.peakForce=Math.max(this.peakForce,this.force);this.bobImpulse.largest=Math.max(this.bobImpulse.largest,this.pendulumInertia*Math.abs(this.speed));
     }
     this.frame.time=start+dt;
-    if(this.bonds!==this.checked){this.checked=this.bonds;this.detachFragments();this.flushRigid();}
+    if(this.cracked){this.cracked=false;this.detach();this.flushRigid();}
     this.stepFragments(dt,angle0);
-    this.peakStress=plate.peakStress;
+    this.peakStress=this.cracks.peakStress;
     this.sync();
   }
-  private detachFragments():void {
-    const pieces=this.plate.fragments();this.fragmentCount=pieces.length+this.fragments.length;
-    // A piece is held when at least two of its nodes sit under the pads; otherwise it is free to fall.
-    const pads=new Set(this.supportNodes);
-    const anchors:number[]=[];
-    for(const piece of pieces){let held=0;for(const n of piece.nodes)if(pads.has(n))held++;if(held<2)this.handOff(piece);else for(const n of piece.nodes)if(pads.has(n))anchors.push(n);}
-    // What is left can still hold shards that hang from it by a hinge (a row of nodes joined through one node): the plate
-    // has no stiffness against their rotation, so they are handed off too, each connected group as one piece.
-    const plate=this.plate,held=plate.heldNodes(anchors),seen=new Uint8Array(plate.nodeCount),nx=plate.nx;
-    for(let start=0;start<plate.nodeCount;start++){
-      if(!plate.active[start]||held[start]||seen[start])continue;
-      const group=[start],stack=[start];seen[start]=1;
-      while(stack.length){
-        const n=stack.pop()!,i=n%nx,j=Math.floor(n/nx);
-        const near:[number,number][]=[];
-        if(i>0)near.push([n-1,plate.bondX(i-1,j)]);if(i<plate.cx)near.push([n+1,plate.bondX(i,j)]);if(j>0)near.push([n-nx,plate.bondY(i,j-1)]);if(j<plate.cy)near.push([n+nx,plate.bondY(i,j)]);
-        for(const [m,bond] of near)if(plate.active[m]&&!held[m]&&!seen[m]&&!plate.broken[bond]){seen[m]=1;group.push(m);stack.push(m);}
+  /** Longest plate step: 0.9 of the stability limit, and while cracks run (a facet broke within the last millisecond, or a
+   * crack tip is driven to at least half the toughness) the time a crack takes to cross one cell at the crack speed. A crack
+   * then advances about a cell per step and each step's stress field includes the relief of the cracks already open; with
+   * the stability step alone (about 0.2 ms) a crack crossed 0.3 m, three cells, in a field that did not yet know of the
+   * cracks beside it, and the cracks near the impact branched and closed into rings. */
+  private stepLimit():number {
+    const stable=.9*this.plate.stableTimeStep(),net=this.cracks;
+    return net.breakTime>=0&&(this.plate.time-net.lastBreak<RUNNING||net.drive>=.5)?Math.min(stable,this.crackStep):stable;
+  }
+  /** The surface stress the crack network reads, from the plate's moments and membrane forces (on each face sigma = N / t
+   * +- 6 M / t^2): normal to a facet, at its midpoint, for initiation; at a crack tip, off the crack's flanks, for
+   * propagation. Then the network's rules break facets, and the plate's bonds they cross break with them. */
+  private crack():boolean {
+    const plate=this.plate,net=this.cracks,mesh=this.mesh,M=this.moments,NF=this.membrane,t=this.thickness,t2=t*t,active=plate.active,flank=this.flank;
+    plate.nodeMoments(M);const membrane=plate.nodeMembraneForces(NF);
+    // A facet initiates only where the surface stress reaches the strength. Each node's bound (|N| / t + 6 |M| / t^2, summed
+    // over the three components: above any normal or principal stress of either face, and so above any value interpolated
+    // from the node) tells when none can, nor (before the first crack) raise the peak recorded: then only the facets at
+    // crack tips are evaluated, for propagation.
+    let bound=0;
+    for(let n=0;n<plate.nodeCount;n++){if(!active[n])continue;const b=6*(Math.abs(M[3*n])+Math.abs(M[3*n+1])+Math.abs(M[3*n+2]))/t2+(membrane?(Math.abs(NF[3*n])+Math.abs(NF[3*n+1])+Math.abs(NF[3*n+2]))/t:0);if(b>bound)bound=b;}
+    const initiate=net.dicing||bound>=net.law.strength+net.law.prestress||(net.breakTime<0&&bound>net.peakStress);
+    const tensor=(w:number,a:number,d:number,c:number,p:number,q:number,r:number,out:Float64Array)=>{
+      a/=w;d/=w;c/=w;p/=w*t;q/=w*t;r/=w*t;
+      out[0]=p+6*a/t2;out[1]=q+6*d/t2;out[2]=r+6*c/t2;out[3]=p-6*a/t2;out[4]=q-6*d/t2;out[5]=r-6*c/t2;
+    };
+    // Initiation: the stress normal to a facet, from the four grid nodes round its midpoint (those still in the plate).
+    const evaluate=(f:number)=>{
+      const nx=mesh.facetNormal[2*f],ny=mesh.facetNormal[2*f+1];let w=0,a=0,d=0,c=0,p=0,q=0,r=0;
+      for(let k=4*f;k<4*f+4;k++){const n=this.facetNodes[k],g=this.facetWeights[k];if(!active[n]||g===0)continue;w+=g;a+=g*M[3*n];d+=g*M[3*n+1];c+=g*M[3*n+2];if(membrane){p+=g*NF[3*n];q+=g*NF[3*n+1];r+=g*NF[3*n+2];}}
+      if(w===0){net.stress[f]=0;return;}
+      net.stress[f]=(nx*nx*p+ny*ny*q+2*nx*ny*r)/(w*t)+6*Math.abs(nx*nx*a+ny*ny*d+2*nx*ny*c)/(w*t2);
+    };
+    // A crack tip runs in the stress the plate carries there, not in the relief beside the crack's own flanks: a node on a
+    // flank (one of its bonds broken) has lost the moment across the crack, so beside a running radial crack the plate's hoop
+    // stress reads zero and its radial stress largest. The tip reads the grid nodes round it that no crack touches: of the
+    // four round it by their bilinear weights, else of the 4 x 4 round it by inverse distance, else the four as they are.
+    const tipStress=(v:number,out:Float64Array)=>{
+      const x=mesh.vertexX[v],y=mesh.vertexY[v],x0=plate.origin[0],y0=plate.origin[1];
+      const below=(lines:Float64Array,val:number)=>{let lo=0,hi=lines.length-2;if(val<=lines[0])return 0;while(lo<hi){const mid=(lo+hi+1)>>1;if(lines[mid]<=val)lo=mid;else hi=mid-1;}return lo;};
+      const i=below(plate.xs,x-x0),j=below(plate.ys,y-y0),u=Math.max(0,Math.min(1,(x-x0-plate.xs[i])/plate.dx[i])),s=Math.max(0,Math.min(1,(y-y0-plate.ys[j])/plate.dy[j]));
+      let w=0,a=0,d=0,c=0,p=0,q=0,r=0;const add=(n:number,g:number)=>{w+=g;a+=g*M[3*n];d+=g*M[3*n+1];c+=g*M[3*n+2];if(membrane){p+=g*NF[3*n];q+=g*NF[3*n+1];r+=g*NF[3*n+2];}};
+      const four:[number,number][]=[[j*plate.nx+i,(1-u)*(1-s)],[j*plate.nx+i+1,u*(1-s)],[(j+1)*plate.nx+i,(1-u)*s],[(j+1)*plate.nx+i+1,u*s]];
+      for(const [n,g] of four)if(active[n]&&!flank[n]&&g>0)add(n,g);
+      if(w===0)for(let jj=Math.max(0,j-1);jj<=Math.min(plate.cy,j+2);jj++)for(let ii=Math.max(0,i-1);ii<=Math.min(plate.cx,i+2);ii++){const n=jj*plate.nx+ii;if(active[n]&&!flank[n])add(n,1/Math.max(1e-3,Math.hypot(plate.x(n)-x,plate.y(n)-y)));}
+      if(w===0)for(const [n,g] of four)if(active[n]&&g>0)add(n,g);
+      if(w===0){out.fill(0);return;}
+      tensor(w,a,d,c,p,q,r,out);
+    };
+    const fresh=net.update(plate.time,evaluate,tipStress,initiate);if(!fresh.length)return false;
+    this.breakPlate(fresh);
+    if(plate.breakTime<0){plate.breakTime=net.breakTime;plate.breakOrigin[0]=net.origin[0];plate.breakOrigin[1]=net.origin[1];}
+    return true;
+  }
+  /** Breaks the plate's bonds that the given facets cross. */
+  private breakPlate(facets:number[]):void {
+    const bonds:number[]=[];for(const f of facets)for(const b of this.facetBonds[f])bonds.push(b);
+    if(bonds.length)this.plate.breakBonds(bonds);
+    for(const b of bonds){const [p,q]=this.plate.bondNodes(b);this.flank[p]=this.flank[q]=1;}
+  }
+  /** Lets go of every piece no clamp pad holds (cells joined by intact facets with no pressed cell among them), each as one
+   * rigid fragment; laminated and wired glass keep every piece (the layer bridges each crack). Cells whose plate nodes no
+   * term of the bending energy ties to a pad hang from a ligament narrower than the plate's grid, which cannot hold them in
+   * bending: they are cut free (their facets break) and let go too. */
+  private detach():void {
+    const net=this.cracks,mesh=this.mesh,plate=this.plate,C=mesh.cellCount;this.cellsFromPlate();
+    for(let pass=0;pass<2;pass++){
+      const root=net.pieces(),root_=root,held=new Uint8Array(C);
+      for(let c=0;c<C;c++)if(!this.gone[c]&&this.clamped[c])held[root[c]]=1;
+      if(this.spec.tie>0)break;
+      const groups=new Map<number,number[]>();
+      for(let c=0;c<C;c++){if(this.gone[c]||held[root[c]])continue;let g=groups.get(root[c]);if(!g)groups.set(root[c],g=[]);g.push(c);}
+      // A piece every crack of which borders one other piece let go in this tick (it sits in a hole of that piece) goes with
+      // it: their collision hulls, wider than the glass, would overlap all round and Box3D could only push it out of the
+      // pane's plane (edge strike: a cell sat 8 mm into a 15.7 kg shard to the end).
+      for(const [root,g] of groups){
+        let host=-1,enclosed=true;
+        for(const c of g){for(const f of mesh.edgeFacet[c]){if(f<0)continue;const o=mesh.facetCells[2*f]===c?mesh.facetCells[2*f+1]:mesh.facetCells[2*f],r=root_[o];if(r===root)continue;if(this.gone[o]||!groups.has(r)||(host>=0&&r!==host)){enclosed=false;break;}host=r;}if(!enclosed)break;}
+        if(enclosed&&host>=0){groups.get(host)!.push(...g);groups.delete(root);}
       }
-      this.handOff(plate.fragmentOf(group.sort((a,b)=>a-b)));this.fragmentCount++;
+      for(const g of groups.values())this.handOff(g);
+      const anchors:number[]=[];for(const n of this.supportNodes)if(plate.active[n])anchors.push(n);
+      const tied=plate.heldNodes(anchors),loose=new Uint8Array(C),strays:number[]=[];let any=false;
+      for(let n=0;n<plate.nodeCount;n++){
+        if(!plate.active[n]||tied[n])continue;const c=this.cellOfNode[n];
+        // A loose node in a pressed cell: the cell stays (the pad holds it), the node, which nothing in the plate holds, leaves.
+        if(this.gone[c]||this.clamped[c])strays.push(n);else{loose[c]=1;any=true;}
+      }
+      if(strays.length){this.cutNodes(strays);this.strays+=strays.length;}
+      if(!any)break;
+      const cut=net.separate(loose,plate.time);this.ligaments+=cut.length;this.breakPlate(cut);
+    }
+    const root=net.pieces(),seen=new Set<number>();for(let c=0;c<C;c++)if(!this.gone[c])seen.add(root[c]);
+    this.fragmentCount=seen.size+this.fragments.length;
+    this.findRims();
+  }
+  /** The rims of the holes the released pieces left: the gone cells in connected groups (across any facet), each a hole
+   * about its centroid; a vertex on a hole's edge that also has an intact facet between two cells still in the plate is a
+   * notch from which a crack can start, outward from the hole's centre, as a crack of length NOTCH. */
+  private findRims():void {
+    const mesh=this.mesh,net=this.cracks,C=mesh.cellCount,parent=new Int32Array(C);for(let c=0;c<C;c++)parent[c]=c;
+    const find=(c:number):number=>{while(parent[c]!==c){parent[c]=parent[parent[c]];c=parent[c];}return c;};
+    for(let f=0;f<mesh.facetCount;f++){const a=mesh.facetCells[2*f],b=mesh.facetCells[2*f+1];if(this.gone[a]&&this.gone[b]){const ra=find(a),rb=find(b);if(ra!==rb)parent[Math.max(ra,rb)]=Math.min(ra,rb);}}
+    const area=new Map<number,number>(),cx=new Map<number,number>(),cy=new Map<number,number>();
+    for(let c=0;c<C;c++)if(this.gone[c]){const r=find(c),A=mesh.area[c];area.set(r,(area.get(r)??0)+A);cx.set(r,(cx.get(r)??0)+A*mesh.cx[c]);cy.set(r,(cy.get(r)??0)+A*mesh.cy[c]);}
+    for(let v=0;v<mesh.vertexCount;v++){
+      if(mesh.vertexEdge[v]||net.rim.has(v))continue;let hole=-1,open=false;
+      for(const f of mesh.vertexFacets[v]){const a=mesh.facetCells[2*f],b=mesh.facetCells[2*f+1];if(this.gone[a])hole=find(a);else if(this.gone[b])hole=find(b);else if(!net.broken[f])open=true;}
+      if(hole<0||!open)continue;
+      const A=area.get(hole)!,x=cx.get(hole)!/A,y=cy.get(hole)!/A,dx=mesh.vertexX[v]-x,dy=mesh.vertexY[v]-y,l=Math.hypot(dx,dy)||1;
+      net.rim.set(v,{a:NOTCH,hx:dx/l,hy:dy/l,t:this.plate.time});
     }
   }
-  private handOff(piece:PlateFragment):void {
-    const plate=this.plate,n=piece.nodes.length,offsets=new Float64Array(3*n),corners:number[]=[];let ixx=0,iyy=0,izz=0;
-    for(let k=0;k<n;k++){
-      const node=piece.nodes[k],ox=plate.x(node)-piece.center[0],oy=plate.y(node)-piece.center[1],oz=plate.w[node]-piece.center[2],m=plate.mass[node];
-      offsets.set([ox,oy,oz],3*k);
-      // Each node carries its own cell as a thin lamina: its point mass plus the cell's own moments of inertia.
-      const [ax,ay]=this.cell(node);
-      ixx+=m*(oy*oy+oz*oz+(ay**2+this.thickness**2)/12);iyy+=m*(ox*ox+oz*oz+(ax**2+this.thickness**2)/12);izz+=m*(ox*ox+oy*oy+(ax**2+ay**2)/12);
-      for(const v of this.pieces[node].vertices)corners.push(ox+v[0],oy+v[1],oz);
-    }
-    let reach=0;for(let k=0;k<corners.length;k+=3)reach=Math.max(reach,Math.hypot(corners[k],corners[k+1],corners[k+2]));
-    const fragment:RigidFragment={reach,nodes:piece.nodes,mass:piece.mass,x:[...piece.center] as V3,v:[0,0,piece.velocity],q:[0,0,0,1],
-      w:[piece.angularVelocity[0],piece.angularVelocity[1],0],inertia:[ixx,iyy,izz],offsets,corners:Float64Array.from(corners),resting:0,body:-1};
-    if(this.rigid)this.pending.push({fragment,piece});
-    plate.detach(piece);this.fragments.push(fragment);
-  }
-  /** Hands a piece to the Box3D world: its mass, centre and full inertia tensor (each node's point mass plus its cell as a
-   * thin lamina), its velocity, and the spin that carries the plate's angular momentum about the centre, I^-1 L; its tiles
-   * as hulls. Records how far Box3D's body (float32) differs from the plate in linear and angular momentum. */
-  private toRigid(piece:PlateFragment,offsets:Float64Array,fragment:RigidFragment):number {
-    const plate=this.plate,n=piece.nodes.length,I=[0,0,0,0,0,0],L=[0,0,0],tiles:Float64Array[]=[];let p=0;
-    for(let k=0;k<n;k++){
-      const node=piece.nodes[k],m=plate.mass[node],ox=offsets[3*k],oy=offsets[3*k+1],oz=offsets[3*k+2],v=plate.v[node];
-      const [ax,ay]=this.cell(node);
-      I[0]+=m*(oy*oy+oz*oz+(ay**2+this.thickness**2)/12);I[1]+=m*(ox*ox+oz*oz+(ax**2+this.thickness**2)/12);I[2]+=m*(ox*ox+oy*oy+(ax**2+ay**2)/12);
-      I[3]-=m*ox*oy;I[4]-=m*ox*oz;I[5]-=m*oy*oz;
+  /** One piece leaves the plate as a rigid fragment: mass and inertia from its cells (each a lamina at its centroid, the
+   * plate's deflection there), velocity and spin the least-squares rigid fit of the plate's velocity at the cells, angular
+   * momentum about the centre the plate's. The plate nodes that lay in its cells leave the plate. */
+  private handOff(group:number[]):void {
+    const mesh=this.mesh,plate=this.plate,areal=this.spec.density*this.thickness+this.spec.addedArealMass,t2=this.thickness**2;
+    // Along a space-filling curve, so that a body with more cells than Box3D's compound limit merges neighbours.
+    group.sort((a,b)=>morton(Math.round((mesh.cx[a]+2)*50),Math.round(mesh.cy[a]*50))-morton(Math.round((mesh.cx[b]+2)*50),Math.round(mesh.cy[b]*50)));
+    let M=0,X=0,Y=0,Z=0,P=0;
+    for(const c of group){const m=areal*mesh.area[c];M+=m;X+=m*mesh.cx[c];Y+=m*mesh.cy[c];Z+=m*this.cellW[c];P+=m*this.cellV[c];}
+    X/=M;Y/=M;Z/=M;const vz=P/M;
+    let sxx=0,syy=0,sxy=0,bx=0,by=0;const I=[0,0,0,0,0,0],L=[0,0,0],offsets=new Float64Array(3*group.length),outlines:Float64Array[]=[],corners:number[]=[];
+    group.forEach((c,k)=>{
+      const m=areal*mesh.area[c],ox=mesh.cx[c]-X,oy=mesh.cy[c]-Y,oz=this.cellW[c]-Z,dv=this.cellV[c]-vz,v=this.cellV[c];
+      offsets[3*k]=ox;offsets[3*k+1]=oy;offsets[3*k+2]=oz;
+      sxx+=m*oy*oy;syy+=m*ox*ox;sxy-=m*ox*oy;bx+=m*oy*dv;by-=m*ox*dv;
+      // Point mass at the centroid plus the cell's own lamina (second moments of its area, and its thickness).
+      I[0]+=m*(oy*oy+oz*oz+t2/12)+areal*mesh.ixx[c];I[1]+=m*(ox*ox+oz*oz+t2/12)+areal*mesh.iyy[c];I[2]+=m*(ox*ox+oy*oy)+areal*(mesh.ixx[c]+mesh.iyy[c]);
+      I[3]-=m*ox*oy+areal*mesh.ixy[c];I[4]-=m*ox*oz;I[5]-=m*oy*oz;
       // r x v with v along z: (r_y v, -r_x v, 0).
-      L[0]+=m*oy*v;L[1]-=m*ox*v;p+=m*v;
-      const tile=new Float64Array(12);this.pieces[node].vertices.forEach((c,i)=>{tile[3*i]=ox+c[0];tile[3*i+1]=oy+c[1];tile[3*i+2]=oz;});tiles.push(tile);
+      L[0]+=m*oy*v;L[1]-=m*ox*v;
+      const poly=mesh.polygons[c],outline=new Float64Array(3*poly.length/2);
+      for(let i=0;i<poly.length/2;i++){outline[3*i]=poly[2*i]-X;outline[3*i+1]=poly[2*i+1]-Y;outline[3*i+2]=oz;corners.push(outline[3*i],outline[3*i+1],oz);}
+      outlines.push(outline);this.gone[c]=1;
+    });
+    const det=sxx*syy-sxy*sxy,wx=det>1e-300?(bx*syy-by*sxy)/det:0,wy=det>1e-300?(sxx*by-sxy*bx)/det:0;
+    let reach=0;for(let k=0;k<corners.length;k+=3)reach=Math.max(reach,Math.hypot(corners[k],corners[k+1],corners[k+2]));
+    // The plate nodes inside leave the plate, cut from the nodes outside.
+    const mine=new Uint8Array(mesh.cellCount);for(const c of group)mine[c]=1;
+    const nodes:number[]=[];for(let n=0;n<plate.nodeCount;n++)if(plate.active[n]&&mine[this.cellOfNode[n]])nodes.push(n);
+    this.cutNodes(nodes);
+    const fragment:RigidFragment={reach,cells:Uint32Array.from(group),nodes:Uint32Array.from(nodes),mass:M,x:[X,Y,Z],v:[0,0,vz],q:[0,0,0,1],w:[wx,wy,0],
+      inertia:[I[0],I[1],I[2]],tensor:I as RigidFragment['tensor'],momentum:L as V3,offsets,outlines,corners:Float64Array.from(corners),resting:0,body:-1};
+    if(this.rigid)this.pending.push(fragment);
+    this.fragments.push(fragment);
+  }
+  /** Takes nodes out of the plate, breaking their bonds to the nodes that stay. */
+  private cutNodes(nodes:number[]):void {
+    const plate=this.plate;if(!nodes.length)return;
+    const inside=new Uint8Array(plate.nodeCount);for(const n of nodes)inside[n]=1;
+    const bonds:number[]=[],nx=plate.nx;
+    for(const n of nodes){
+      const i=n%nx,j=(n-i)/nx,near:[number,number][]=[];
+      if(i>0)near.push([n-1,plate.bondX(i-1,j)]);if(i<plate.cx)near.push([n+1,plate.bondX(i,j)]);if(j>0)near.push([n-nx,plate.bondY(i,j-1)]);if(j<plate.cy)near.push([n+nx,plate.bondY(i,j)]);
+      for(const [m,b] of near)if(!inside[m]&&!plate.broken[b])bonds.push(b);
     }
-    const spin=solve3(I,L),release:FragmentRelease={mass:piece.mass,center:[...piece.center],velocity:[0,0,piece.velocity],angularVelocity:spin,inertia:I as FragmentRelease['inertia'],tiles,thickness:this.thickness};
+    if(bonds.length)plate.breakBonds(bonds);plate.detach(plate.fragmentOf(nodes));
+  }
+  /** Hands a fragment to the Box3D world: its mass, centre and full inertia tensor, its velocity, and the spin that carries the
+   * plate's angular momentum about the centre, I^-1 L; its cells as hulls. Records how far Box3D's body (float32) differs
+   * from the plate in linear and angular momentum. */
+  private toRigid(fragment:RigidFragment):number {
+    const I=fragment.tensor,L=fragment.momentum,p=fragment.mass*fragment.v[2];
+    // Box3D holds float32: a spin component below its smallest normal number is zero.
+    const spin=solve3(I,L).map(x=>Math.abs(x)<1e-30?0:x) as V3,release:FragmentRelease={mass:fragment.mass,center:[...fragment.x],velocity:[0,0,fragment.v[2]],angularVelocity:spin,inertia:I,tiles:fragment.outlines,thickness:this.thickness};
     const rigid=this.rigid!,shift=this.outOfBob(release);
     if(shift>0){fragment.x=[...release.center] as V3;this.releaseShift.count++;this.releaseShift.largest=Math.max(this.releaseShift.largest,shift);}
-    const inside=this.clampOverlap(release.center,[0,0,0,1],release.tiles.map(t=>t),null)>CLAMP_TOUCH;if(inside)this.startedInClamp++;
+    const inside=this.clampOverlap(release.center,[0,0,0,1],release.tiles,null)>CLAMP_TOUCH;if(inside)this.startedInClamp++;
     const index=rigid.add(release,!inside),state=rigid.state(index),held=rigid.world.bodyMassData(rigid.handle(index)).inertia;
     const pb=[state.mass*state.linearVelocity[0],state.mass*state.linearVelocity[1],state.mass*state.linearVelocity[2]],w=state.angularVelocity;
     const Lb=[held[0]*w[0]+held[3]*w[1]+held[4]*w[2],held[3]*w[0]+held[1]*w[1]+held[5]*w[2],held[4]*w[0]+held[5]*w[1]+held[2]*w[2]];
-    const scaleP=Math.max(Math.abs(p),piece.mass*1e-3),scaleL=Math.max(Math.hypot(...L),Math.max(I[0],I[1],I[2])*1e-3);
+    const scaleP=Math.max(Math.abs(p),fragment.mass*1e-3),scaleL=Math.max(Math.hypot(...L),Math.max(I[0],I[1],I[2])*1e-3);
     this.releaseError.linear=Math.max(this.releaseError.linear,Math.hypot(pb[0],pb[1],pb[2]-p)/scaleP);
     this.releaseError.angular=Math.max(this.releaseError.angular,Math.hypot(Lb[0]-L[0],Lb[1]-L[1],Lb[2]-L[2])/scaleL);
     return index;
   }
-  /** Makes the Box3D bodies of the pieces handed off in this tick. At the first release the glass still held in the frame
-   * (every active node's tile) and the bob enter the world; a released node's held tile leaves it. */
+  /** Makes the Box3D bodies of the fragments handed off in this tick. At the first release the glass still held in the frame
+   * (every cell still in the plate) and the bob enter the world; a released cell's held tile leaves it. */
   private flushRigid():void {
-    const rigid=this.rigid;if(!rigid||!this.pending.length)return;const plate=this.plate;
+    const rigid=this.rigid;if(!rigid||!this.pending.length)return;const C=this.mesh.cellCount;
     if(!rigid.hasBob){
       rigid.addBob(this.pendulumMass,GLASS_RIG.bobRadius,this.bob);
-      for(let n=0;n<plate.nodeCount;n++)if(plate.active[n]){const pose=this.tilePose(n);rigid.holdTile(n,this.tileCorners(n),pose.position,pose.rotation);}
-      this.near=new Uint8Array(plate.nodeCount);this.nearNext=new Uint8Array(plate.nodeCount);
+      for(let c=0;c<C;c++)if(!this.gone[c]){const pose=this.cellPose(c);rigid.holdTile(c,this.cellCorners(c),pose.position,pose.rotation);}
+      this.near=new Uint8Array(C);this.nearNext=new Uint8Array(C);
     }
-    for(const {piece} of this.pending)for(const n of piece.nodes){rigid.dropTile(n);this.near[n]=0;}
-    for(const {fragment,piece} of this.pending)fragment.body=this.toRigid(piece,fragment.offsets,fragment);
+    for(const fragment of this.pending)for(const c of fragment.cells){rigid.dropTile(c);this.near[c]=0;}
+    for(const fragment of this.pending)fragment.body=this.toRigid(fragment);
     this.pending.length=0;
   }
-  /** Slopes [w_x, w_y] at node n (central differences inside, one-sided at the edges), as the tiles are drawn. */
+  /** Slopes [w_x, w_y] at node n (central differences inside, one-sided at the edges). */
   private slope(n:number):[number,number] {
-    const plate=this.plate,i=n%plate.nx,j=Math.floor(n/plate.nx),w=plate.w,X=plate.xs,Y=plate.ys,f=!this.refine;
-    const gx=i>0&&i<plate.cx?(w[n+1]-w[n-1])/(f?2*plate.hx:X[i+1]-X[i-1]):i===0?(w[n+1]-w[n])/(f?plate.hx:X[1]-X[0]):(w[n]-w[n-1])/(f?plate.hx:X[i]-X[i-1]);
-    const gy=j>0&&j<plate.cy?(w[n+plate.nx]-w[n-plate.nx])/(f?2*plate.hy:Y[j+1]-Y[j-1]):j===0?(w[n+plate.nx]-w[n])/(f?plate.hy:Y[1]-Y[0]):(w[n]-w[n-plate.nx])/(f?plate.hy:Y[j]-Y[j-1]);
+    const plate=this.plate,i=n%plate.nx,j=Math.floor(n/plate.nx),w=plate.w,X=plate.xs,Y=plate.ys;
+    const gx=i>0&&i<plate.cx?(w[n+1]-w[n-1])/(X[i+1]-X[i-1]):i===0?(w[n+1]-w[n])/(X[1]-X[0]):(w[n]-w[n-1])/(X[i]-X[i-1]);
+    const gy=j>0&&j<plate.cy?(w[n+plate.nx]-w[n-plate.nx])/(Y[j+1]-Y[j-1]):j===0?(w[n+plate.nx]-w[n])/(Y[1]-Y[0]):(w[n]-w[n-plate.nx])/(Y[j]-Y[j-1]);
     return [gx,gy];
   }
-  /** Pose of the drawn tile of a node of the plate: at (x, y, w), turned by its slopes (XYZ Euler angles w_y, -w_x, 0). */
-  tilePose(n:number):{position:[number,number,number];rotation:[number,number,number,number]} {
-    const [gx,gy]=this.slope(n);return {position:[this.tile[n].x,this.tile[n].y,this.plate.w[n]],rotation:eulerQuaternion(gy,-gx,0)};
+  /** Deflection, velocity and slopes of every cell still in the plate: the bilinear mean over the four grid nodes around its
+   * centroid that are still in the plate and on its side of every crack; a cell with none keeps its last values. */
+  private cellsFromPlate():void {
+    const plate=this.plate,net=this.cracks;
+    for(let c=0;c<this.mesh.cellCount;c++){
+      if(this.gone[c])continue;let W=0,w=0,v=0,gx=0,gy=0;
+      for(let k=4*c;k<4*c+4;k++){
+        const n=this.cellNodes[k],g=this.cellWeights[k];if(g===0||!plate.active[n])continue;
+        let cut=false;for(const f of this.cellBlock[k])if(net.broken[f]){cut=true;break;}if(cut)continue;
+        const s=this.slope(n);W+=g;w+=g*plate.w[n];v+=g*plate.v[n];gx+=g*s[0];gy+=g*s[1];
+      }
+      if(W>0){this.cellW[c]=w/W;this.cellV[c]=v/W;this.cellGx[c]=gx/W;this.cellGy[c]=gy/W;}
+    }
   }
-  /** The four outline corners of a node's tile relative to its node, flat (12 numbers). */
-  tileCorners(n:number):Float64Array {const out=new Float64Array(12);this.pieces[n].vertices.forEach((v,k)=>{out[3*k]=v[0];out[3*k+1]=v[1];out[3*k+2]=v[2];});return out;}
-  /** Nodes whose tiles lie within `margin` of the box [lo, hi] in x and y (pane coordinates are node offsets plus the origin). */
-  private nodesNear(lo:number[],hi:number[],margin:number,visit:(n:number)=>void):void {
-    const plate=this.plate,below=(lines:Float64Array,v:number)=>{let a=0,b=lines.length-1;if(v<=lines[0])return 0;while(a<b){const m=(a+b+1)>>1;if(lines[m]<=v)a=m;else b=m-1;}return a;};
-    const i0=below(plate.xs,lo[0]-margin-plate.origin[0]),i1=Math.min(plate.cx,below(plate.xs,hi[0]+margin-plate.origin[0])+1);
-    const j0=below(plate.ys,lo[1]-margin-plate.origin[1]),j1=Math.min(plate.cy,below(plate.ys,hi[1]+margin-plate.origin[1])+1);
-    for(let j=j0;j<=j1;j++)for(let i=i0;i<=i1;i++)visit(j*plate.nx+i);
+  /** Pose of the drawn tile of a cell still in the plate: at (x, y, w) of its centroid, turned by its slopes (XYZ Euler angles
+   * w_y, -w_x, 0). */
+  cellPose(c:number):{position:[number,number,number];rotation:[number,number,number,number]} {
+    return {position:[this.mesh.cx[c],this.mesh.cy[c],this.cellW[c]],rotation:eulerQuaternion(this.cellGy[c],-this.cellGx[c],0)};
   }
+  /** The outline corners of a cell relative to its centroid, flat (3 per corner). */
+  cellCorners(c:number):Float64Array {const v=this.pieces[c].vertices,out=new Float64Array(3*v.length);v.forEach((p,k)=>{out[3*k]=p[0];out[3*k+1]=p[1];out[3*k+2]=p[2];});return out;}
   /** Largest overlap of a fragment's collision hulls (its tiles at a pose, widened by FRAGMENT_MARGIN, `hull` thick) with the
    * clamp pads and the held glass's hulls, m. */
   private clampOverlap(center:readonly number[],rotation:readonly number[],tiles:Float64Array[]|null,fragment:RigidFragment|null):number {
     const rigid=this.rigid!,half=rigid.hull/2,prisms:ReturnType<typeof tilePrism>[]=[];
-    if(tiles)for(const t of tiles)prisms.push(tilePrism(widenOutline(t,FRAGMENT_MARGIN),0,center,rotation,half));
-    else if(fragment)for(let k=0;k<fragment.nodes.length;k++)prisms.push(tilePrism(widenOutline(fragment.corners.subarray(12*k,12*k+12),FRAGMENT_MARGIN),0,center,rotation,half));
+    for(const t of tiles??fragment!.outlines)prisms.push(tilePrism(widenOutline(t,FRAGMENT_MARGIN),0,center,rotation,half));
     let worst=0;const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
     for(const P of prisms)for(const p of P)for(let a=0;a<3;a++){lo[a]=Math.min(lo[a],p[a]);hi[a]=Math.max(hi[a],p[a]);}
     for(const pad of this.pads){
       if(pad.lo.some((v,a)=>v>hi[a])||pad.hi.some((v,a)=>v<lo[a]))continue;
       for(const P of prisms)worst=Math.max(worst,prismOverlap(P,pad.prism));
     }
-    const plate=this.plate;
-    this.nodesNear(lo,hi,.12,n=>{
-      if(!plate.active[n]||!rigid.isHeld(n))return;const z=plate.w[n];if(z-.06>hi[2]||z+.06<lo[2])return;
-      const pose=this.tilePose(n),H=tilePrism(widenOutline(this.tileCorners(n),HELD_MARGIN),0,pose.position,pose.rotation,half);
+    const r=.5*Math.hypot(hi[0]-lo[0],hi[1]-lo[1])+this.largestCell+.05;
+    this.mesh.cellsNear(.5*(lo[0]+hi[0]),.5*(lo[1]+hi[1]),r,c=>{
+      if(this.gone[c]||!rigid.isHeld(c))return;const z=this.cellW[c];if(z-.06>hi[2]||z+.06<lo[2])return;
+      const pose=this.cellPose(c),H=tilePrism(widenOutline(this.cellCorners(c),HELD_MARGIN),0,pose.position,pose.rotation,half);
       for(const P of prisms)worst=Math.max(worst,prismOverlap(P,H));
     });
     return worst;
@@ -416,19 +637,19 @@ export class GlassModel extends LabModel {
     }
     return Math.hypot(release.center[0]-start[0],release.center[1]-start[1],release.center[2]-start[2]);
   }
-  /** The held tiles near a fragment that may move this tick follow the plate (a kinematic body reaching the plate's pose at
-   * the end of the tick); a tile that comes near is first put at its pose; one that is no longer near stops. */
+  /** The held cells near a fragment that may move this tick follow the plate (a kinematic body reaching the plate's pose at
+   * the end of the tick); a cell that comes near is first put at its pose; one that is no longer near stops. */
   private followPlate(dt:number):void {
-    const rigid=this.rigid!,plate=this.plate,next=this.nearNext;next.fill(0);let slab=0;
-    for(let n=0;n<plate.nodeCount;n++)if(plate.active[n])slab=Math.max(slab,Math.abs(plate.w[n]));slab+=rigid.hull+.05;
+    const rigid=this.rigid!,next=this.nearNext,C=this.mesh.cellCount;next.fill(0);let slab=0;
+    for(let c=0;c<C;c++)if(!this.gone[c])slab=Math.max(slab,Math.abs(this.cellW[c]));slab+=rigid.hull+.05;
     for(const f of this.fragments){
       if(f.resting>.5)continue;const r=f.reach+rigid.hull+Math.hypot(f.v[0],f.v[1],f.v[2])*dt+.05;
       if(f.x[2]-r>slab||f.x[2]+r<-slab)continue;
-      this.nodesNear([f.x[0]-r,f.x[1]-r],[f.x[0]+r,f.x[1]+r],0,n=>{if(plate.active[n])next[n]=1;});
+      this.mesh.cellsNear(f.x[0],f.x[1],r+this.largestCell,c=>{if(!this.gone[c])next[c]=1;});
     }
-    for(let n=0;n<plate.nodeCount;n++){
-      if(!next[n]){if(this.near[n])rigid.stopTile(n);continue;}
-      const pose=this.tilePose(n);rigid.moveTile(n,pose.position,pose.rotation,this.near[n]?dt:0);
+    for(let c=0;c<C;c++){
+      if(!next[c]){if(this.near[c])rigid.stopTile(c);continue;}
+      const pose=this.cellPose(c);rigid.moveTile(c,pose.position,pose.rotation,this.near[c]?dt:0);
     }
     this.near.set(next);
   }
@@ -444,7 +665,7 @@ export class GlassModel extends LabModel {
   private stepFragments(dt:number,angle0:number):void {
     if(this.rigid){
       const rigid=this.rigid;if(!rigid.count)return;
-      this.followPlate(dt);
+      this.cellsFromPlate();this.followPlate(dt);
       // The bob goes from its pose at the start of the tick to its pose now, as the pendulum went, turning with the arm.
       const a=glassBobPosition(angle0,this.impactX),b=this.bob;
       rigid.driveBob(a,[(b[0]-a[0])/dt,(b[1]-a[1])/dt,(b[2]-a[2])/dt],-(this.angle-angle0)/dt);
@@ -487,23 +708,24 @@ export class GlassModel extends LabModel {
     }
   }
   private sync():void {
-    const f=this.frame,plate=this.plate,pos=f.positions,rot=f.rotations,d=f.damage;let travel=0;
-    for(let n=0;n<plate.nodeCount;n++){
-      if(!plate.active[n])continue;const w=plate.w,[gx,gy]=this.slope(n);
-      pos[3*n]=this.tile[n].x;pos[3*n+1]=this.tile[n].y;pos[3*n+2]=w[n];rot[3*n]=gy;rot[3*n+1]=-gx;rot[3*n+2]=0;travel=Math.max(travel,Math.abs(w[n]));
+    const f=this.frame,plate=this.plate,mesh=this.mesh,net=this.cracks,pos=f.positions,rot=f.rotations,d=f.damage,C=mesh.cellCount;let travel=0,held=0;
+    this.cellsFromPlate();
+    for(let n=0;n<plate.nodeCount;n++)if(plate.active[n])travel=Math.max(travel,Math.abs(plate.w[n]));
+    for(let c=0;c<C;c++){
+      if(this.gone[c])continue;held+=mesh.area[c];
+      pos[3*c]=mesh.cx[c];pos[3*c+1]=mesh.cy[c];pos[3*c+2]=this.cellW[c];rot[3*c]=this.cellGy[c];rot[3*c+1]=-this.cellGx[c];rot[3*c+2]=0;
     }
-    const out=[0,0,0];let throwDistance=0,held=0;
-    for(let n=0;n<plate.nodeCount;n++)if(plate.active[n])held+=plate.area[n];
-    for(const g of this.fragments){for(let k=0;k<g.nodes.length;k++){
-      const n=g.nodes[k];rotate(g.q,g.offsets[3*k],g.offsets[3*k+1],g.offsets[3*k+2],out);
-      pos[3*n]=g.x[0]+out[0];pos[3*n+1]=g.x[1]+out[1];pos[3*n+2]=g.x[2]+out[2];euler(g.q,rot,3*n);
+    const out=[0,0,0];let throwDistance=0;
+    for(const g of this.fragments){for(let k=0;k<g.cells.length;k++){
+      const c=g.cells[k];rotate(g.q,g.offsets[3*k],g.offsets[3*k+1],g.offsets[3*k+2],out);
+      pos[3*c]=g.x[0]+out[0];pos[3*c+1]=g.x[1]+out[1];pos[3*c+2]=g.x[2]+out[2];euler(g.q,rot,3*c);
     }throwDistance=Math.max(throwDistance,Math.abs(g.x[2]));}
-    this.throwDistance=throwDistance;this.retained=held/(this.panelWidth*this.panelHeight);
+    this.throwDistance=throwDistance;this.retained=Math.min(1,held/(this.panelWidth*this.panelHeight));
     d.fill(0);
-    for(let b=0;b<plate.bondCount;b++)if(plate.broken[b]){const [p,q]=plate.bondNodes(b);d[p]=d[q]=1;}
-    for(const g of this.fragments)for(const n of g.nodes)d[n]=1;
-    f.cracks!.set(plate.broken);f.actuator=this.angle;
-    const broken=plate.breakTime>=0,falling=this.fragments.filter(g=>g.resting<=.5).length;
+    for(let e=0;e<mesh.facetCount;e++)if(net.broken[e]){d[mesh.facetCells[2*e]]=1;d[mesh.facetCells[2*e+1]]=1;}
+    for(let c=0;c<C;c++)if(this.gone[c])d[c]=1;
+    f.cracks!.set(net.broken);f.actuator=this.angle;
+    const broken=net.breakTime>=0,falling=this.fragments.filter(g=>g.resting<=.5).length;
     f.phase=!broken?(this.frame.time===0?'Ready':this.peakForce>0?'Impact absorbed · intact':'Pendulum falling'):this.spec.tie>0?'Fractured · retained by interlayer':falling?'Fractured · fragments falling':'Fractured · fragments at rest';
     f.metrics=[this.peakForce/1000,this.peakStress/1e6,travel*1000];
     const limit=(this.spec.strength+this.spec.prestress)/1e6;

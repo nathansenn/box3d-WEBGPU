@@ -1,5 +1,9 @@
 # Glass contact mechanics
 
+## 2026-12-01: the glass lab's cracks run on a crack network
+
+The SI glass lab (not the convex-contact scene below) now cracks along a Voronoi crack network with crack propagation by stress intensity, and draws and releases its cells instead of the plate's 0.1 m tiles; its fragments' collision outlines are convex polygons (`widenOutline`, `tilePrism`, `prismOverlap` and `nearestOnTile` in `glass-fragments.ts` take any convex outline, and `collisionOutline` drops edges under 5 mm). Root cause, sources, numbers and limits: [`STUDIO_MATERIAL_LABS.md`](STUDIO_MATERIAL_LABS.md), *Crack network*.
+
 ## 2026-11-12: the Studio's glass lab no longer runs this scene
 
 The glass impact lab now runs in SI units on a Kirchhoff plate with brittle fracture ([`STUDIO_MATERIAL_LABS.md`](STUDIO_MATERIAL_LABS.md)). The convex-contact glass scene below is kept, unchanged, as `ConvexGlassModel` in `src/studio/material-labs/glass-convex.ts`: it remains the qualification scene of `src/engine/convex-contact.ts` (`tests/studio/glass-*.test.mjs`, `tests/studio/material-collision.test.mjs`, `scripts/glass-collision-qualify.mjs`). `tests/studio/material-labs.test.mjs` now tests the SI lab and runs in the Studio gate.

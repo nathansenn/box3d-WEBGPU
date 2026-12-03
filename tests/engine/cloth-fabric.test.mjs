@@ -1,5 +1,5 @@
 // Woven fabric in the calibrated cloth (src/engine/cloth.ts): orthotropic membrane, tension-only edge cables and
-// strength-based tearing, against closed forms. SI units. Measured values are printed (`--test-reporter=spec`);
+// strength-based tearing by splitting the mesh along its edges, against closed forms. SI units. Measured values are printed (`--test-reporter=spec`);
 // docs/CLOTH.md and docs/STUDIO_CANOPY.md quote them.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -97,27 +97,33 @@ test('edge cables are tension-only bars: a pretensioned cable carries E A (L / L
   assert.equal(slack.cableTensions()[0], 0, 'a long cable is slack');
 });
 
-test('tearing: an intact strip fails at its strength times its width; a strip with a slit fails below the net-section load', () => {
+/** Pieces of a cloth: triangles joined through shared nodes, largest first. */
+const pieces = (cloth) => {
+  const parent = Int32Array.from({length: cloth.nodeCount}, (_, i) => i), find = i => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; }, t = cloth.triangles;
+  for (let k = 0; k < cloth.triangleCount; k++) { const r = find(t[3 * k]); parent[find(t[3 * k + 1])] = r; parent[find(t[3 * k + 2])] = r; }
+  const sizes = new Map(); for (let k = 0; k < cloth.triangleCount; k++) { const r = find(t[3 * k]); sizes.set(r, (sizes.get(r) ?? 0) + 1); }
+  return [...sizes.values()].sort((a, b) => b - a);
+};
+
+test('tearing: an intact strip fails at its strength times its width; a strip with a slit fails below the net-section load and the tear runs straight across', () => {
   const W = 0.2, L = 0.6, nx = 24, nz = 16, strength = 120e3;
   const run = (slit) => {
     const g = clothGrid({nx, ny: nz, u: [L, 0, 0], v: [0, 0, W], origin: [0, 0, 0], diagonal: 'alternate'});
-    let tris = Array.from(g.triangles);
-    const cloth = new Cloth({positions: g.positions, triangles: tris, material: fabric([1, 0, 0], {strength: {warp: strength, weft: strength}}), config: {dt: 0.01, gravity: [0, 0, 0], drag: 20}});
+    const cloth = new Cloth({positions: g.positions, triangles: g.triangles, material: fabric([1, 0, 0], {strength: {warp: strength, weft: strength}}), config: {dt: 0.01, gravity: [0, 0, 0], drag: 20}});
     for (let j = 0; j <= nz; j++) cloth.pin(g.node(0, j));
-    if (slit) {
-      // A slit of half the width across the middle: the triangles on one column, from the edge to the centre, start torn.
-      const mask = cloth.tornMask; for (let k = 0; k < tris.length / 3; k++) { const ns = [tris[3 * k], tris[3 * k + 1], tris[3 * k + 2]], is = ns.map(v => v % (nx + 1)), js = ns.map(v => Math.floor(v / (nx + 1)));
-        if (Math.min(...is) === nx / 2 && Math.max(...js) <= nz / 2) mask[k] = 1; }
-    }
-    // Ramp the end force; the step at which the strip parts is the failure load.
+    const mass = cloth.mass();
+    // A slit of half the width across the middle: the edges of the middle grid line from the edge to the centre, cut.
+    if (slit) for (let j = 0; j < nz / 2; j++) assert.equal(cloth.cutEdge(g.node(nx / 2, j), g.node(nx / 2, j + 1)), true);
+    // Ramp the end force; the first step that cuts an edge (beyond the slit) is the failure load. Then hold it until the strip parts.
+    let onset = Infinity;
     for (let s = 1; s <= 200; s++) {
       const T = strength * s / 160;
       for (let j = 0; j <= nz; j++) cloth.setNodalForce(g.node(nx, j), [T * W / nz * (j === 0 || j === nz ? 0.5 : 1), 0, 0]);
-      const before = cloth.tornCount;cloth.step();
-      // The first step that tears a triangle beyond the slit (the strip then unzips under the same load).
-      if (cloth.tornCount > before) return {T, torn: cloth.tornCount};
+      const before = cloth.cutCount; cloth.step();
+      if (cloth.cutCount > before && onset === Infinity) onset = T;
+      if (pieces(cloth).length > 1) break;
     }
-    return {T: Infinity, torn: cloth.tornCount};
+    return {T: onset, cloth, mass};
   };
   const intact = run(false), cut = run(true);
   console.log(`# tearing: intact strip starts to tear at ${(intact.T / 1e3).toFixed(1)} kN/m (strength ${strength / 1e3}), slit of W/2 starts at ${(cut.T / 1e3).toFixed(1)} kN/m (net section ${strength / 2e3})`);
@@ -125,14 +131,47 @@ test('tearing: an intact strip fails at its strength times its width; a strip wi
   // 1225 kN/m) they differ by about the stretch, and the strip's stress lags the ramp by a load increment (0.6%). Band 0.99 to 1.12.
   assert.ok(intact.T >= strength * 0.99 && intact.T <= strength * 1.12, `intact ${intact.T}`);
   // Net section: a strength criterion cannot carry more than strength x (W - slit). The slit tip concentrates the stress, so it
-  // starts far earlier. Fracture estimate: an edge crack a = W / 2 has K = sigma sqrt(pi a) F, F(0.5) = 2.82 (Tada); a triangle of
-  // size h at the tip averages K / sqrt(2 pi r) over r < h to 2 K / sqrt(2 pi h); it tears when that reaches the strength.
+  // starts far earlier. Fracture estimate: an edge crack a = W / 2 has K = sigma sqrt(pi a) F, F(0.5) = 2.82 (Tada); averaged over
+  // a cell h ahead of the tip, K / sqrt(2 pi r) gives 2 K / sqrt(2 pi h); the edge ahead opens when that reaches the strength.
   const a = W / 2, h = W / nz, estimate = strength * Math.sqrt(2 * Math.PI * h) / (2 * Math.sqrt(Math.PI * a) * 2.82);
   console.log(`# slit: LEFM element estimate ${(estimate / 1e3).toFixed(1)} kN/m, measured / estimate ${(cut.T / estimate).toFixed(2)}`);
   assert.ok(cut.T <= strength / 2, `slit ${cut.T} above the net section`);
-  // 0.7 to 1.5: the estimate is order-of-magnitude (one-element averaging, the clamped end, the 0.6% load steps). Strength-based
-  // tearing is mesh-dependent at a crack tip; refine the mesh and the onset falls as sqrt(h).
-  assert.ok(cut.T > 0.7 * estimate && cut.T < 1.5 * estimate, `slit ${cut.T} estimate ${estimate}`);
+  // 1 to 3: the tip criterion reads the force that holds the tip node (its nodal force), which keeps about half the singular
+  // concentration on this mesh (measured 2.1 times the estimate; a constant-strain triangle alone keeps under a quarter of it).
+  // Strength-based tearing is mesh-dependent at a crack tip: refine the mesh and the onset falls.
+  assert.ok(cut.T > estimate && cut.T < 3 * estimate, `slit ${cut.T} estimate ${estimate}`);
+  // Each strip parts into two pieces along one straight tear across its width, with no triangle removed and its mass kept.
+  for (const [label, r] of [['intact', intact], ['slit', cut]]) {
+    const p = pieces(r.cloth);
+    console.log(`# ${label}: ${r.cloth.cutCount} edges cut, tear ${r.cloth.tearLength.toFixed(3)} m, pieces ${p.join(' + ')} triangles, ${r.cloth.nodeCount - (nx + 1) * (nz + 1)} nodes added`);
+    assert.equal(p.length, 2, `${label}: two pieces`); assert.equal(p[0] + p[1], 2 * nx * nz);
+    close(r.cloth.tearLength, W, 1e-9, `${label}: one straight tear across the width`);
+    close(r.cloth.mass(), r.mass, 1e-12, `${label}: mass`);
+  }
+});
+
+test('a cut splits the nodes it separates: mass and momentum are kept, the copies move with the node they came from, cables and held nodes do not split', () => {
+  const g = clothGrid({nx: 6, ny: 4, u: [1.2, 0, 0], v: [0, 0, 0.8], origin: [0, 1, 0]});
+  const velocities = new Float64Array(g.positions.length); for (let i = 0; i < velocities.length / 3; i++) { velocities[3 * i] = 0.3 + 0.01 * i; velocities[3 * i + 1] = -0.2; }
+  const cloth = new Cloth({positions: g.positions, triangles: g.triangles, velocities, material: fabric([1, 0, 0], {strength: {warp: 1e5}}), config: {dt: 0.01, gravity: [0, 0, 0]},
+    pinned: [g.node(5, 2)], cables: [{nodes: Array.from({length: 7}, (_, i) => g.node(i, 0)), axialStiffness: 1e6}], extraMass: Array.from({length: 35}, (_, i) => 0.1 * i)});
+  const m0 = cloth.mass(), p0 = Array.from(cloth.linearMomentum()), n0 = cloth.nodeCount;
+  // A cut across the sheet along the grid line x = 0.6 m: from the cable (row 0) to the free edge (row 4).
+  for (let j = 0; j < 4; j++) cloth.cutEdge(g.node(3, j), g.node(3, j + 1));
+  // The cable node (3, 0) stays whole; nodes (3, 1) to (3, 4) split in two.
+  assert.equal(cloth.nodeCount, n0 + 4); assert.equal(cloth.cutCount, 4); close(cloth.tearLength, 0.8, 1e-12, 'tear length');
+  // The two halves still hang together on the cable node, as fabric on both sides of a tear stays hemmed to an edge cable.
+  assert.deepEqual(pieces(cloth), [48]);
+  for (let i = n0; i < cloth.nodeCount; i++) assert.ok(cloth.positions.slice(3 * i, 3 * i + 3).every((x, k) => x === g.positions[3 * g.node(3, i - n0 + 1) + k]), 'a copy sits where its node is');
+  close(cloth.mass(), m0, 1e-14, 'mass'); const p1 = cloth.linearMomentum(); for (let k = 0; k < 3; k++) close(p1[k], p0[k], 1e-12, `momentum ${k}`);
+  for (let i = n0; i < cloth.nodeCount; i++) assert.ok(cloth.extraMassOf(i) > 0 && cloth.masses[i] > cloth.extraMassOf(i), 'a copy takes its share of fabric and extra mass');
+  // Held nodes do not split: a cut through the pinned node (5, 2) leaves it one node.
+  assert.equal(cloth.cutEdge(g.node(5, 1), g.node(5, 2)), true); assert.equal(cloth.cutEdge(g.node(5, 2), g.node(5, 3)), true);
+  assert.equal(cloth.nodeCount, n0 + 4); assert.ok(cloth.isPinned(g.node(5, 2)));
+  assert.throws(() => cloth.cutEdge(g.node(0, 0), g.node(1, 0)), /inside the cloth/, 'a boundary edge has nothing to cut');
+  assert.equal(cloth.cutEdge(g.node(3, 1), g.node(3, 0)) , false, 'already cut');
+  // The cloth steps on, finite.
+  cloth.step(5); for (const v of cloth.positions) assert.ok(Number.isFinite(v));
 });
 
 test('a torn, orthotropic cloth with cables resumes from a checkpoint bit for bit', () => {
@@ -144,7 +183,7 @@ test('a torn, orthotropic cloth with cables resumes from a checkpoint bit for bi
     return cloth;
   };
   const a = make(); a.step(20); const saved = encodeState(a.saveState()); a.step(20);
-  assert.ok(a.tornCount > 0, 'it tore');
+  assert.ok(a.cutCount > 0 && a.nodeCount > 81, 'it tore and split');
   const b = make(); b.restoreState(decodeState(saved)); b.step(20);
   assert.deepEqual(encodeState(b.saveState()), encodeState(a.saveState()));
 });

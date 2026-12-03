@@ -113,8 +113,12 @@ export function validateStudioSnapshot(value: unknown, shared?: StudioBuffers): 
   } else if (s.press !== undefined) throw new EngineError('INVALID_PAYLOAD', 'Unexpected press telemetry.');
   if (s.si !== undefined) {
     if (s.study !== 'bridge') throw new EngineError('INVALID_PAYLOAD', 'Unexpected SI bridge readings.');
-    const si = record(s.si, 'si'), keys = ['crowd', 'wind', 'hangersFailed', 'hangersCut', 'midspan', 'drop', 'lateral', 'maxHanger', 'hangerUtilisation', 'maxMain', 'mainUtilisation', 'girderStress', 'girderUtilisation', 'towerUtilisation', 'saddle'];
-    onlyKeys(si, [...keys, 'hangers'], 'si');
+    const si = record(s.si, 'si'), keys = ['crowd', 'wind', 'hangersFailed', 'hangersCut', 'midspan', 'drop', 'lateral', 'maxHanger', 'hangerUtilisation', 'maxMain', 'mainUtilisation', 'girderStress', 'girderUtilisation', 'towerUtilisation', 'saddle',
+      'strandsRuptured', 'steelRuptured', 'bearingsBroken', 'plasticHinges', 'backstaysBroken', 'lowestDeck', 'deckInWater'];
+    onlyKeys(si, [...keys, 'hangers', 'model', 'condition', 'saddles'], 'si');
+    if ((si.model !== 'linear' && si.model !== 'large') || typeof si.condition !== 'string' || si.condition.length > 64) throw new EngineError('INVALID_PAYLOAD', 'Invalid SI bridge model or condition.');
+    if (!Array.isArray(si.saddles) || si.saddles.length !== 12) throw new EngineError('INVALID_PAYLOAD', 'SI saddle displacements must hold 12 values.');
+    for (const value of si.saddles) finite(value, 'si.saddles');
     for (const key of keys) finite(si[key], `si.${key}`);
     integer(si.hangersFailed, 'si.hangersFailed', 0, 70); integer(si.hangersCut, 'si.hangersCut', 0, si.hangersFailed as number);
     if (!Array.isArray(si.hangers) || si.hangers.length !== 70) throw new EngineError('INVALID_PAYLOAD', 'SI hanger tensions must hold 70 values.');

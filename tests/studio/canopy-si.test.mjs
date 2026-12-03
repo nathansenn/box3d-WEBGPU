@@ -18,21 +18,56 @@ test('form-found canopy: the corner posts carry its weight; under 2 kPa of snow 
   for(let i=0;i<120*3;i++)sim.step();
   const snow=.2*CANOPY_SNOW_PER_LOAD*c.area.reduce((a,b)=>a+b,0),r=sim.response();
   console.log(`# 2 kPa: reaction ${(c.supportReaction()/1e3).toFixed(3)} kN for weight ${(weight/1e3).toFixed(3)} + snow ${(snow/1e3).toFixed(3)} kN; sag ${(r.deflection*1e3).toFixed(0)} mm; utilisation ${sim.maxStrain.toFixed(3)}; edge cable ${(Math.max(...c.cloth.cableTensions())/1e3).toFixed(1)} kN`);
-  // 0.5%: the drag-damped approach to rest after the ramp (dynamic reactions, 1 s after the load stopped rising).
-  close(c.supportReaction(),weight+snow,.005,'reaction');
+  // The snow is mass on the fabric (q / g per m^2 of plan): 2 kPa on 68 m^2 is 13.6 t.
+  close(c.snowMass*9.81,snow,1e-12,'snow mass');close(c.cloth.mass()*9.81,weight+snow,1e-9,'fabric and snow');
+  // Dynamic: 1 s after the load stopped rising the snow-laden sheet still swings (2 kPa in 0.36 s is nearly a step load);
+  // 3% here. At rest (static solve under the held loads) the posts carry weight plus snow.
+  close(c.supportReaction(),weight+snow,.03,'dynamic reaction');
+  c.cloth.solveStatic();
+  console.log(`# 2 kPa at rest: reaction ${(c.supportReaction()/1e3).toFixed(3)} kN; sag ${(Math.max(...Array.from({length:c.settled.length},(_,i)=>c.settled[i]-c.cloth.positions[3*i+1])))*1e3|0} mm`);
+  close(c.supportReaction(),weight+snow,1e-4,'static reaction');
   assert.ok(r.deflection>.3&&r.deflection<1.5,`sag ${r.deflection} m`);assert.equal(r.broken,0);assert.ok(sim.maxStrain<.2);
 });
 
-test('overload at half strength: yarns reach their strength, triangles tear, the drawn sheet breaks and events record it',()=>{
+test('overload at half strength: yarns reach their strength, edges tear, the drawn sheet splits and events record it',()=>{
   const sim=make(4.5,.5,.25);
-  for(let i=0;i<Math.round(120*4.2)&&sim.canopySI.cloth.tornCount===0;i++)sim.step();
+  for(let i=0;i<Math.round(120*4.2)&&sim.canopySI.cloth.cutCount===0;i++)sim.step();
   const c=sim.canopySI,load=sim.load*CANOPY_SNOW_PER_LOAD/1e3;
   console.log(`# first tear at ${sim.time.toFixed(2)} s under ${load.toFixed(1)} kPa (strength ${(c.strengthWarp/1e3).toFixed(1)} kN/m warp)`);
-  assert.ok(c.cloth.tornCount>0,'it tore');assert.ok(sim.events.some(e=>e.type==='break'));
+  assert.ok(c.cloth.cutCount>0,'it tore');assert.ok(sim.events.some(e=>e.type==='break'));
   // The fabric at library strength carries 50 kPa at about 0.94 utilisation; at half strength it tears near 20 kPa.
   assert.ok(load>10&&load<35,`tear load ${load} kPa`);
   for(let i=0;i<12;i++)sim.step();
   assert.ok(sim.response().broken>0&&sim.response().phase!=='Ready');
+});
+
+test('the overload tears the membrane along the weave into large flaps that stay on the cables: mass kept, no confetti, no explosive speeds',()=>{
+  // The Studio's default case (canopy-tear): 45 kPa target at half the library strength, 3.75 m/s wind; 5.67 s as in the film.
+  const sim=make(4.5,.5,.25),c=sim.canopySI,cl=c.cloth,fabric=cl.mass(),T=cl.triangleCount;
+  let vmax=0,maxCut=0;
+  for(let i=0;i<680;i++){
+    const before=cl.cutCount;sim.step();maxCut=Math.max(maxCut,cl.cutCount-before);
+    for(let n=0;n<cl.nodeCount;n++)vmax=Math.max(vmax,Math.hypot(cl.velocities[3*n],cl.velocities[3*n+1],cl.velocities[3*n+2]));
+  }
+  // Pieces: triangles joined through shared cloth nodes (a flap hung on a cable joins the cable's other fabric there).
+  const parent=Int32Array.from({length:cl.nodeCount},(_,i)=>i),find=i=>{while(parent[i]!==i){parent[i]=parent[parent[i]];i=parent[i];}return i;},tri=cl.triangles;
+  for(let k=0;k<T;k++){const r=find(tri[3*k]);parent[find(tri[3*k+1])]=r;parent[find(tri[3*k+2])]=r;}
+  const sizes=new Map();for(let k=0;k<T;k++){const r=find(tri[3*k]);sizes.set(r,(sizes.get(r)??0)+1);}
+  const pieces=[...sizes.values()].sort((a,b)=>b-a);
+  // Along the weave: cut edges along a grid row (the warp) or column (the weft).
+  let axis=0,cuts=0;const mask=cl.cutMask,cols=sim.config.cols;
+  for(let o=0;o<mask.length;o++){if(!mask[o])continue;const f=sim.faces[(o/3)|0],a=f.nodes[o%3],b=f.nodes[(o%3+1)%3];cuts++;if(a%cols===b%cols||Math.floor(a/cols)===Math.floor(b/cols))axis++;}
+  // The fabric's own mass, node by node (the snow on a node is up to 3,000 times it).
+  let snowNow=0,fabricNow=0;for(let n=0;n<cl.nodeCount;n++){snowNow+=cl.extraMassOf(n);fabricNow+=cl.masses[n]-cl.extraMassOf(n);}
+  console.log(`# 5.67 s: ${cl.cutCount} edges cut (${cl.tearLength.toFixed(1)} m, at most ${maxCut} in one step), ${(100*axis/cuts).toFixed(0)}% along warp or weft; ${cl.nodeCount} nodes; pieces ${pieces.join(', ')}; fastest node ${vmax.toFixed(1)} m/s; fabric ${fabricNow.toFixed(6)} kg of ${fabric.toFixed(6)}; snow ${(snowNow/1e3).toFixed(1)} t`);
+  assert.equal(cl.triangleCount,1664,'no triangle removed');
+  close(fabricNow,fabric,1e-9,'fabric mass');
+  assert.ok(cl.tearLength>10,`a tear runs: ${cl.tearLength} m`);
+  assert.ok(axis/cuts>.85,`tears run along the weave: ${axis}/${cuts}`);
+  assert.ok(pieces.length<=4&&pieces.at(-1)>=20,`large flaps, no confetti: ${pieces}`);
+  // Before (element erosion, massless snow): 1,112 of 1,664 triangles eroded, nodes at up to 150 m/s.
+  assert.ok(vmax<25,`no explosive speeds: ${vmax} m/s`);
+  assert.ok(maxCut<=8,`the tear grows a few edges a step: ${maxCut}`);
 });
 
 test('the Studio runtime runs the SI canopy, and its checkpoint resumes the cloth bit for bit, tears included',async()=>{
@@ -90,5 +125,5 @@ test('the canopy under EN uplift: the nodal wind forces are the field, and at re
   c.cloth.solveStatic();
   console.log(`# v_b 15 m/s: q_p ${q.toFixed(0)} Pa, uplift ${(force/1e3).toFixed(2)} kN, weight ${(weight/1e3).toFixed(2)} kN, post reaction ${(c.supportReaction()/1e3).toFixed(2)} kN, rise ${((Math.max(...Array.from({length:c.settled.length},(_,i)=>c.cloth.positions[3*i+1]-c.settled[i]))))*1e3|0} mm`);
   close(c.supportReaction(),weight-force,2e-3,'static: reaction = weight - uplift');
-  assert.equal(c.cloth.tornCount,0);
+  assert.equal(c.cloth.cutCount,0);
 });
