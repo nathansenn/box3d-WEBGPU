@@ -26,7 +26,7 @@ const npm=process.platform==='win32'?'npm.cmd':'npm';
 const gate=name=>run(npm,['run',name]);
 
 function pullRequestGate(){
-  gate('typecheck');gate('bench:breakthrough:compile');
+  gate('typecheck');gate('test:nedo');gate('bench:breakthrough:compile');
   for(const file of ['unit','sparse-upload','dirty-record-tracker','engineering-evidence','execution-graph','water-reference','water-surface-plan','projection-depth','instance-visibility'])run(process.execPath,[`.test-build/tests/${file}.test.js`]);
   run(process.execPath,['--test','tests/round4-statistics.test.mjs']);
   run('python3',['tests/round5-worker.test.py']);

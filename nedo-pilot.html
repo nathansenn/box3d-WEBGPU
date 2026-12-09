@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
+    <title>Box3D · Cloth solver pilot</title>
+    <link rel="icon" href="data:,">
+  </head>
+  <body>
+    <main class="pilot">
+      <header class="pilot-header">
+        <div>
+          <a class="wordmark" href="./">BOX3D <span>Physics lab</span></a>
+          <p class="eyebrow">Optional experiment</p>
+          <h1>Cloth solver pilot</h1>
+          <p class="intro">Run a small pinned cloth fixture, inspect its state, and export the measurements from this device.</p>
+        </div>
+        <a class="text-link" href="./gpu-probe.html">GPU compute checks <span aria-hidden="true">↗</span></a>
+      </header>
+
+      <div class="pilot-layout">
+        <section class="scene-panel" aria-labelledby="scene-title">
+          <div class="scene-heading">
+            <div><h2 id="scene-title">Pinned cloth</h2><p id="mesh-description">Preparing the shared fixture…</p><p id="collision-description">Preparing collision geometry…</p></div>
+            <span class="state-tag" id="run-state">Loading</span>
+          </div>
+          <div id="viewport" class="viewport">
+            <div class="viewport-message" id="viewport-message">Preparing the 3D view…</div>
+            <div class="scene-key" aria-hidden="true"><span></span> Fixed anchors</div>
+          </div>
+          <div class="view-controls">
+            <p>Drag to orbit · scroll or pinch to zoom</p>
+            <label class="checkbox"><input id="wireframe" type="checkbox"> Wireframe</label>
+            <button class="button-quiet" id="reset-view" type="button">Reset view</button>
+          </div>
+          <p class="scene-note">The sphere and floor are fixture colliders. The pin supports are visual guides.</p>
+        </section>
+
+        <aside class="controls-panel" aria-label="Simulation controls and measurements">
+          <fieldset class="solver-options">
+            <legend>Simulation backend</legend>
+            <label class="solver-option">
+              <input type="radio" name="backend" value="box3d" checked>
+              <span><strong>Box3D baseline</strong><small>Existing numerical cloth solver</small></span>
+            </label>
+            <label class="solver-option">
+              <input type="radio" name="backend" value="nedo">
+              <span><strong>NeDO pilot</strong><small>Optional WebGPU compute</small></span>
+            </label>
+          </fieldset>
+
+          <div class="playback-controls" aria-label="Playback">
+            <button id="start" class="button-primary" type="button" disabled>Start</button>
+            <button id="pause" type="button" disabled>Pause</button>
+            <button id="step" type="button" disabled>Step</button>
+            <button id="reset" type="button" disabled>Reset</button>
+          </div>
+          <p id="status" class="status" role="status" aria-live="polite">Preparing the Box3D baseline…</p>
+          <div class="error-panel" id="error-panel" hidden>
+            <p id="error-message"></p>
+            <button id="use-baseline" type="button">Use Box3D baseline</button>
+          </div>
+
+          <section class="diagnostics" aria-labelledby="diagnostics-title">
+            <h2 id="diagnostics-title">Live measurements</h2>
+            <p id="audit-summary" class="audit-summary">Initial state only</p>
+            <dl>
+              <div><dt>Compute</dt><dd id="compute-value">—</dd></div>
+              <div><dt>Display</dt><dd id="renderer-value">Starting…</dd></div>
+              <div><dt>Simulation time</dt><dd id="time-value">0.000 s</dd></div>
+              <div><dt>Completed steps</dt><dd id="steps-value">0</dd></div>
+              <div><dt>Finite coordinates</dt><dd id="finite-value">Not checked</dd></div>
+              <div><dt>Current sample checks</dt><dd id="sample-checks-value">Not checked</dd></div>
+              <div><dt>Maximum anchor error</dt><dd id="anchor-value">—</dd></div>
+              <div><dt>Collider penetration</dt><dd id="penetration-value">—</dd></div>
+              <div><dt>Self intersections</dt><dd id="intersections-value">Not checked</dd></div>
+              <div><dt id="step-time-label">Last batch wall time</dt><dd id="step-time-value">—</dd></div>
+            </dl>
+            <p class="measurement-note">Batch time includes physics, GPU waits, readback, and audits. It excludes drawing and is not a frame-rate benchmark. Collision counts are discrete fixture checks, not a general contact guarantee.</p>
+          </section>
+
+          <button id="download-evidence" class="button-export" type="button">Download evidence JSON <span aria-hidden="true">↓</span></button>
+          <p class="evidence-note">Exports fixture settings, observed state, samples, and errors. All results describe this session.</p>
+        </aside>
+      </div>
+
+      <section class="scope-panel" aria-labelledby="scope-title">
+        <h2 id="scope-title">What this experiment measures</h2>
+        <p>Both backends start from the same mesh and fixed anchors. Their material models and numerical methods differ; matching geometry alone does not establish physical equivalence. The NeDO model is a community WebGPU implementation and requires its own validation.</p>
+        <div class="research-links"><a href="./docs/solvers/nedo-cloth.html">Pilot methods →</a><a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener noreferrer">NeDO research ↗</a><a href="https://github.com/scottstts/NeDO-Web-Sim" target="_blank" rel="noopener noreferrer">WebGPU implementation ↗</a><a href="./">Return to Studio →</a></div>
+      </section>
+    </main>
+    <noscript>This interactive pilot requires JavaScript. The Box3D Studio is available from the link above.</noscript>
+    <script type="module" src="/src/nedo-pilot.ts"></script>
+  </body>
+</html>

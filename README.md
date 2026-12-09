@@ -73,6 +73,24 @@ An invalid file or link is reported in the panel with the validator's list of pr
 - Optional TurboQuant transport for remote snapshots and replay storage.
 - Exact source manifest and reproducible benchmark/validation commands.
 
+## NeDO cloth pilot
+
+[`nedo-pilot.html`](nedo-pilot.html) compares the existing Box3D cloth with an optional
+learned NeDO optimizer on the same pinned sheet, sphere and floor. Select **NeDO**
+to load the pinned `nedo-web-sim@0.3.0` package and run its actual bundled pretrained
+model on WebGPU. The page displays the completed samples with WebGL2, checks every
+physics substep independently, and exports the configuration, checkpoint identity
+and diagnostics as JSON. Box3D remains the default; the Studio canopy is unchanged.
+The browser fixture uses 24 cells per edge and a declared 4 mm sphere collision
+proxy; the rendered and audited sphere keeps its physical radius. The adapter
+also retains the unpadded coarse configuration to reproduce its contact failures.
+
+Run `npm run test:nedo` for genuine small-mesh neural CPU-reference inference and
+independent geometry tests. The CPU reference is test-only, not the browser's fallback.
+The material laws differ, and diagnostic wall time includes readback and auditing;
+this pilot does not establish physical equivalence, penetration-free motion or a
+hardware speedup. [Integration, limits and reproduction](docs/NEDO_CLOTH.md).
+
 ## Math runtime pilot
 
 The [math runtime pilot](docs/MATH_RUNTIME_PILOT.md) adds a typed incremental execution graph, validated water-surface planning in the renderer, and an optional four-pass WebGPU water solver. The renderer can consume the solver's buffers directly, with no per-step CPU field upload. The existing simulation backend remains the default; forcing, droplets, floaters, and rigid-body feedback continue to use the established simulation path.
