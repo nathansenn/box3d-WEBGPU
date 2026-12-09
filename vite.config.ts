@@ -16,7 +16,13 @@ export default defineConfig({
   plugins: [{
     name: 'box3d-license-notices',
     generateBundle() {
-      for (const [fileName, sourceFile] of [['licenses/project.txt', 'LICENSE'], ['licenses/third-party.txt', 'THIRD_PARTY_NOTICES.md'], ['licenses/box3d.txt', 'public/box3d/BOX3D_LICENSE.txt']]) {
+      for (const [fileName, sourceFile] of [
+        ['licenses/project.txt', 'LICENSE'],
+        ['licenses/third-party.txt', 'THIRD_PARTY_NOTICES.md'],
+        ['licenses/box3d.txt', 'public/box3d/BOX3D_LICENSE.txt'],
+        ['licenses/nedo-web-sim.txt', 'node_modules/nedo-web-sim/LICENSE'],
+        ['licenses/nedo-web-sim-notice.txt', 'node_modules/nedo-web-sim/NOTICE'],
+      ]) {
         this.emitFile({ type: 'asset', fileName, source: readFileSync(new URL('./' + sourceFile, import.meta.url), 'utf8') });
       }
     },
@@ -29,6 +35,8 @@ export default defineConfig({
         lab: fileURLToPath(new URL('./lab.html', import.meta.url)),
         // The GPU compute check (docs/GPU_COMPUTE.md): validation and timings of the compute backends on the visitor's device.
         gpu: fileURLToPath(new URL('./gpu-probe.html', import.meta.url)),
+        // Optional learned cloth solver with per-substep diagnostic readback.
+        nedo: fileURLToPath(new URL('./nedo-pilot.html', import.meta.url)),
         // Flow studies (docs/FLOW.md): four lattice-Boltzmann studies run in a worker and drawn with box3d-webgpu-kit/flow-three.
         flow: fileURLToPath(new URL('./flow-demo.html', import.meta.url)),
       },

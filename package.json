@@ -108,6 +108,9 @@
     "fuzz:long": "node scripts/fuzz.mjs long",
     "fuzz:soak": "node scripts/fuzz.mjs soak",
     "test:engine": "node --test --test-concurrency=1 tests/engine/*.test.mjs",
+    "test:nedo": "node --test tests/engine/nedo-*.test.mjs",
+    "check:nedo:browser": "node scripts/nedo-browser-check.mjs",
+    "check:nedo:gpu": "node scripts/nedo-gpu-check.mjs",
     "test:heat": "node --import ./scripts/register-typescript.mjs --test tests/engine/heat.test.mjs",
     "test:solid": "node --test tests/engine/solid.test.mjs tests/engine/solid-viscoelastic.test.mjs tests/engine/solid-plasticity.test.mjs tests/engine/press-brake.test.mjs tests/engine/solid-concrete.test.mjs tests/engine/solid-nodal.test.mjs",
     "test:fracture": "node --test tests/engine/solid-fracture.test.mjs",
@@ -197,6 +200,7 @@
     "@fontsource/ibm-plex-mono": "^5.3.0",
     "@fontsource/inter": "^5.3.0",
     "@phosphor-icons/web": "^2.1.2",
+    "nedo-web-sim": "0.3.0",
     "three": "0.185.1"
   }
 }

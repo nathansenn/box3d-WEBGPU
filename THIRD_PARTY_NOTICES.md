@@ -36,6 +36,24 @@ them.
 - Bundled into the Engineering Studio's build. The kit's `box3d-webgpu-kit/three` adapter imports nothing from it:
   it works on any object shaped like an `InstancedMesh`, and lists `three` as an optional peer dependency.
 
+## NeDO cloth pilot
+
+- npm package: `nedo-web-sim` 0.3.0, pinned exactly; Apache License 2.0.
+- Implementation: <https://github.com/scottstts/NeDO-Web-Sim>.
+- Original NeDO: Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen;
+  <https://github.com/zhojyu/nedo>, source commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61`.
+- Bundled pretrained checkpoint: `2026-12-05.pt`, original SHA-256
+  `2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`.
+- The dependency also credits DAT and separating-plane collision utilities from
+  the Newton Physics Engine, copyright 2025–2026 The Newton Developers, Apache 2.0.
+
+Only the opt-in NeDO pilot dynamically loads this dependency and its converted
+weights. The existing calibrated cloth and the published kit do not use NeDO.
+The site's build distributes the dependency's complete Apache license and NOTICE
+at `licenses/nedo-web-sim.txt` and `licenses/nedo-web-sim-notice.txt`. Box3D's wrapper
+and independent diagnostic checks are new integration code; they do not modify
+the package's solver or checkpoint. See [docs/NEDO_CLOTH.md](docs/NEDO_CLOTH.md).
+
 ## Fonts
 
 - Inter (`@fontsource/inter` 5.3.0), IBM Plex Mono (`@fontsource/ibm-plex-mono` 5.3.0) and Barlow Condensed
