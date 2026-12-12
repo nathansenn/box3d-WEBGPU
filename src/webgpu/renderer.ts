@@ -186,6 +186,15 @@ fn decodeOctNormal(encoded : vec2<f32>) -> vec3<f32> {
 // The browser package ships a 2x2 Poliigon-derived material atlas. Tile order:
 // weathered concrete, galvanized metal, woven fabric, and honed stone. The
 // second texture stores tangent-space normal RGB and roughness in alpha.
+// Both cloth paths use the same unwrapped derivatives. Fade warp and weft
+// independently toward their mean as the projected weave crosses Nyquist.
+const clothSampling = /* wgsl */ `
+fn filteredThread(phase : f32) -> f32 {
+  let rate = fwidth(phase) * 0.15915494309;
+  return 0.5 + 0.5 * sin(phase) * (1.0 - smoothstep(0.25, 0.5, rate));
+}
+`;
+
 const materialAtlasSampling = /* wgsl */ `
 fn materialTileUv(tile : u32, uv : vec2<f32>) -> vec2<f32> {
   let cell = vec2<f32>(f32(tile & 1u), f32(tile >> 1u));
@@ -808,6 +817,7 @@ const clothShader = /* wgsl */ `
 ${sceneUniformStruct}
 ${packedSurfaceDecode}
 ${materialAtlasSampling}
+${clothSampling}
 
 @group(0) @binding(0)
 var<uniform> scene : SceneUniforms;
@@ -901,11 +911,13 @@ fn fsMain(input : VertexOut, @builtin(front_facing) frontFacing : bool) -> @loca
   let toLight = -lightDirection;
   let halfVector = normalize(viewDirection + toLight);
 
-  let warp = 0.5 + 0.5 * sin(input.uv.x * 1256.637 + input.uv.y * 7.0);
-  let weft = 0.5 + 0.5 * sin(input.uv.y * 942.478 + input.uv.x * 5.0);
+  let warp = filteredThread(input.uv.x * 1256.637 + input.uv.y * 7.0);
+  let weft = filteredThread(input.uv.y * 942.478 + input.uv.x * 5.0);
   let weave = mix(0.82, 1.12, warp * weft);
   let stress = clamp(input.color.a, 0.0, 1.0);
-  let textile = textureSample(materialAlbedoAtlas, materialAtlasSampler, materialTileUv(2u, input.uv * vec2<f32>(5.0, 4.0))).rgb;
+  let fabricUv = input.uv * vec2<f32>(5.0, 4.0);
+  let textile = textureSampleGrad(materialAlbedoAtlas, materialAtlasSampler,
+    materialTileUv(2u, fabricUv), dpdx(fabricUv) * 0.485, dpdy(fabricUv) * 0.485).rgb;
   let tint = srgbToLinear(clamp(input.color.rgb * weave, vec3<f32>(0.0), vec3<f32>(1.0)));
   let baseColor = tint * mix(vec3<f32>(1.0), textile * 1.55, 0.48);
   let nDotL = max(dot(normal, toLight), 0.0);
@@ -1116,6 +1128,7 @@ ${sceneUniformStruct}
 ${gpuSurfaceVertexOut}
 ${gpuSurfaceShadowSampling}
 ${materialAtlasSampling}
+${clothSampling}
 
 @group(0) @binding(0)
 var<uniform> scene : SceneUniforms;
@@ -1231,11 +1244,13 @@ fn fsMain(input : GpuSurfaceVertexOut, @builtin(front_facing) frontFacing : bool
   let lightDirection = normalize(scene.lightDirExposure.xyz);
   let toLight = -lightDirection;
   let halfVector = normalize(viewDirection + toLight);
-  let warp = 0.5 + 0.5 * sin(input.uv.x * 1256.637 + input.uv.y * 7.0);
-  let weft = 0.5 + 0.5 * sin(input.uv.y * 942.478 + input.uv.x * 5.0);
+  let warp = filteredThread(input.uv.x * 1256.637 + input.uv.y * 7.0);
+  let weft = filteredThread(input.uv.y * 942.478 + input.uv.x * 5.0);
   let weave = mix(0.82, 1.12, warp * weft);
   let stress = clamp(input.color.a, 0.0, 1.0);
-  let textile = textureSample(materialAlbedoAtlas, materialAtlasSampler, materialTileUv(2u, input.uv * vec2<f32>(5.0, 4.0))).rgb;
+  let fabricUv = input.uv * vec2<f32>(5.0, 4.0);
+  let textile = textureSampleGrad(materialAlbedoAtlas, materialAtlasSampler,
+    materialTileUv(2u, fabricUv), dpdx(fabricUv) * 0.485, dpdy(fabricUv) * 0.485).rgb;
   let tint = srgbToLinear(clamp(input.color.rgb * weave, vec3<f32>(0.0), vec3<f32>(1.0)));
   let baseColor = tint * mix(vec3<f32>(1.0), textile * 1.55, 0.48);
   let nDotL = max(dot(normal, toLight), 0.0);
@@ -3099,12 +3114,16 @@ export class WebGPURenderer {
     this.msaaTexture = null;
     this.msaaView = null;
 
+    // Only these two attachments die in the main pass. The resolved HDR
+    // texture feeds postprocessing and the shadow map survives across frames.
+    const transient = (GPUTextureUsage as typeof GPUTextureUsage & { TRANSIENT_ATTACHMENT?: number }).TRANSIENT_ATTACHMENT;
+    const scratchUsage = GPUTextureUsage.RENDER_ATTACHMENT | (transient ?? 0);
     this.depthTexture = this.device.createTexture({
       label: `AAA ${this.sampleCount}x depth`,
       size: [width, height],
       sampleCount: this.sampleCount,
       format: 'depth24plus',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      usage: scratchUsage,
     });
     this.depthView = this.depthTexture.createView();
 
@@ -3122,7 +3141,7 @@ export class WebGPURenderer {
         size: [width, height],
         sampleCount: 4,
         format: HDR_FORMAT,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        usage: scratchUsage,
       });
       this.msaaView = this.msaaTexture.createView();
     } else {
@@ -4183,7 +4202,7 @@ export class WebGPURenderer {
         view: this.depthView,
         depthClearValue: 1,
         depthLoadOp: 'clear',
-        depthStoreOp: 'store',
+        depthStoreOp: 'discard',
       },
     } as TimedRenderPassDescriptor);
 
