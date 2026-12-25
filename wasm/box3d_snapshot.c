@@ -279,24 +279,76 @@ void* b3w_snapshot_restore(b3WorldId worldId, const uint8_t* data, int size)
 	return holder;
 }
 
+// Two axes across a hinge's or an unsteered wheel's own axis, along which the solver keeps its sideways torque.
+static b3Vec3 b3w_perp_axis(b3Quat quatA, b3Quat relQ, b3Vec3 axis)
+{
+    return b3MulSV(0.5f, b3RotateVector(quatA, b3Add(b3MulSV(relQ.s, axis), b3Cross(relQ.v, axis))));
+}
+
+static b3Vec3 b3w_wheel_torque(const b3WheelJoint* joint, b3Quat quatA, b3Quat quatB)
+{
+    if (b3DotQuat(quatA, quatB) < 0.0f) quatB = b3NegateQuat(quatB);
+    const b3Matrix3 matrixA = b3MakeMatrixFromQuat(quatA);
+    const b3Vec3 spinAxis = b3RotateVector(quatB, b3Vec3_axisZ);
+    if (!joint->enableSteering)
+    {
+        // The motor's part of this is not reliable in v0.1.0, see the header.
+        const b3Quat relQ = b3InvMulQuat(quatA, quatB);
+        return b3Blend3(joint->angularImpulse.x, b3w_perp_axis(quatA, relQ, b3Vec3_axisX), joint->angularImpulse.y,
+            b3w_perp_axis(quatA, relQ, b3Vec3_axisY), joint->spinImpulse, spinAxis);
+    }
+    const float cs = b3Dot(spinAxis, matrixA.cz), ss = -b3Dot(spinAxis, matrixA.cy), square = cs * cs + ss * ss;
+    const b3Vec3 steeringAxis = b3MulSV(square > 0.0f ? 1.0f / square : 0.0f,
+        b3Cross(spinAxis, b3Sub(b3MulSV(-cs, matrixA.cy), b3MulSV(ss, matrixA.cz))));
+    const float steering = joint->steeringSpringImpulse + joint->lowerSteeringImpulse - joint->upperSteeringImpulse;
+    return b3Blend3(joint->angularImpulse.x, b3Cross(spinAxis, matrixA.cx), joint->spinImpulse, spinAxis, steering, steeringAxis);
+}
+
 void b3w_joint_reaction(b3JointId id, b3Vec3* force, b3Vec3* torque)
 {
     *force = b3Joint_GetConstraintForce(id);
     *torque = b3Joint_GetConstraintTorque(id);
-    const b3JointType type = b3Joint_GetType(id);
-    if (type != b3_revoluteJoint && type != b3_prismaticJoint) return;
     b3World* world = b3GetWorld(id.world0);
     const b3JointSim* base = b3GetJointSim(world, b3GetJointFullId(world, id));
-    const b3Quat frame = b3MulQuat(b3GetBodyTransform(world, base->bodyIdA).q, base->localFrameA.q);
-    if (type == b3_revoluteJoint)
+    const b3Quat quatA = b3MulQuat(b3GetBodyTransform(world, base->bodyIdA).q, base->localFrameA.q);
+    // Below, each impulse is put back on the axis the solver applied it along (the b3WarmStart... functions).
+    switch (base->type)
     {
-        const b3RevoluteJoint* joint = &base->revoluteJoint;
-        const float axial = joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse;
-        *torque = b3MulAdd(*torque, -world->inv_h * axial, b3RotateVector(frame, b3Vec3_axisZ));
-        return;
+        case b3_revoluteJoint:
+        {
+            const b3RevoluteJoint* joint = &base->revoluteJoint;
+            const float axial = joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse;
+            *torque = b3MulSV(world->inv_h,
+                b3Blend3(joint->perpImpulse.x, joint->perpAxisX, joint->perpImpulse.y, joint->perpAxisY, axial, joint->rotationAxisZ));
+            break;
+        }
+        case b3_prismaticJoint:
+        {
+            const b3PrismaticJoint* joint = &base->prismaticJoint;
+            const b3Vec3 impulse = { joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse,
+                joint->perpImpulse.x, joint->perpImpulse.y };
+            *force = b3RotateVector(quatA, b3MulSV(world->inv_h, impulse));
+            *torque = b3MulSV(world->inv_h, joint->angularImpulse);
+            break;
+        }
+        case b3_sphericalJoint:
+        {
+            const b3SphericalJoint* joint = &base->sphericalJoint;
+            const b3Vec3 held = b3Add(joint->springImpulse, joint->motorImpulse);
+            *torque = b3MulSV(world->inv_h, b3Add(held,
+                b3Blend2(-joint->swingImpulse, joint->swingAxis, joint->lowerTwistImpulse - joint->upperTwistImpulse, joint->twistJacobian)));
+            break;
+        }
+        case b3_wheelJoint:
+        {
+            const b3WheelJoint* joint = &base->wheelJoint;
+            const b3Vec3 impulse = { joint->suspensionSpringImpulse + joint->lowerSuspensionImpulse - joint->upperSuspensionImpulse,
+                joint->linearImpulse.x, joint->linearImpulse.y };
+            const b3Quat quatB = b3MulQuat(b3GetBodyTransform(world, base->bodyIdB).q, base->localFrameB.q);
+            *force = b3RotateVector(quatA, b3MulSV(world->inv_h, impulse));
+            *torque = b3MulSV(world->inv_h, b3w_wheel_torque(joint, quatA, quatB));
+            break;
+        }
+        default: break;
     }
-    const b3PrismaticJoint* joint = &base->prismaticJoint;
-    const b3Vec3 impulse = { joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse,
-        joint->perpImpulse.x, joint->perpImpulse.y };
-    *force = b3RotateVector(frame, b3MulSV(world->inv_h, impulse));
 }

@@ -12,7 +12,7 @@
   },
   "bridge": {
     "source": "wasm/box3d_web.c",
-    "sha256": "03ef4ed120ca18c8463b32e654cd4ede3191302af5bbc7745b0e598b60ae96e9",
+    "sha256": "067a70a531b5e1c5f3a1b10d31dffa926ae0b781be09ec59b926171a6f4a7617",
     "lazyReplayHash": true,
     "sleepingWorldTransformCache": true,
     "independentColorRevision": true,
@@ -27,7 +27,7 @@
     "concreteReinforcementRig": true,
     "glassFractureStage": true,
     "checkpointSource": "wasm/box3d_snapshot.c",
-    "checkpointSha256": "43575bdec5c1600d2c3b7f1baeb4d69fcc4c05004427ef66ab4130b1fc958248"
+    "checkpointSha256": "5b6df755a0bb87a7842395eed3b7593d9c804ab88b09f0bf5534adf42426793a"
   },
   "artifacts": {
     "box3d.js": {
@@ -35,8 +35,8 @@
       "sha256": "c17177712b58e7bf7701313bc652fa32d93f0c176b0ea323c15eb6ced93945e4"
     },
     "box3d.wasm": {
-      "bytes": 587365,
-      "sha256": "64df4f53eb912217ec664594f1b7be3ab7f4b39931cb0b9b0ff9cf7f51df3ff6"
+      "bytes": 589982,
+      "sha256": "bf86869658d2df833f83dd2e6d1e4fdf4f90f62db5acbfd791cfb843ec3ad2db"
     }
   },
   "validation": {
@@ -172,7 +172,7 @@
     "bridge": "wasm/box3d_web.c compiled unchanged; b3CreateWorld and b3World_Step renamed per source",
     "sources": {
       "threadsSha256": "5785c8eb105440000ad2520149a6ebf6f6317dca3d4b5724011972861c57f2cb",
-      "bridgeSha256": "03ef4ed120ca18c8463b32e654cd4ede3191302af5bbc7745b0e598b60ae96e9",
+      "bridgeSha256": "067a70a531b5e1c5f3a1b10d31dffa926ae0b781be09ec59b926171a6f4a7617",
       "cmakeSha256": "c698a6a7b8759a1c4dddc03a0f5ef9989942e4ef80222d436345e821f02bf0a1"
     },
     "artifacts": {
@@ -181,8 +181,8 @@
         "sha256": "601e70b7cfe0c62b71855a1cdd5750f9ffdab0d2fd68cfd1a614f7d88363c56e"
       },
       "box3d-mt.wasm": {
-        "bytes": 598316,
-        "sha256": "ae28038f44da942a1afa06d585797843ec6bb29fc91bb94bd20deb02bfb57ffe"
+        "bytes": 600933,
+        "sha256": "061483bcc60d5f8f204bda1aa57d565643559c7932612018ddeb5d253d8a97c1"
       }
     },
     "build": {

@@ -25,6 +25,8 @@ const rotate = ([x, y, z, w], v) => {
   return [v[0] + w * t[0] + y * t[2] - z * t[1], v[1] + w * t[1] + z * t[0] - x * t[2], v[2] + w * t[2] + x * t[1] - y * t[0]];
 };
 const conjugate = q => [-q[0], -q[1], -q[2], q[3]];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const multiply = (a, b) => [...add(add(scale(b, a[3]), a, b[3]), cross(a, b)), a[3] * b[3] - dot(a, b)];
 const axisAngle = (axis, angle) => { const n = length(axis), s = Math.sin(angle / 2) / n; return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(angle / 2)]; };
 
 // ---------------------------------------------------------------------------------------------------
@@ -752,6 +754,69 @@ export async function breakableWeld(K, {threshold = 500, arm = 0, rate = 60} = {
     // The block is free afterwards: it must be falling.
     run(world, 0.25);
     return {threshold, load, carriedBefore, reported, mass, weight: mass * G, broke: brokeAt !== null, events, fallingSpeed: -world.getState(block).linearVelocity[1], resolution: (arm > 0 ? arm : 1) * rate * DT};
+  } finally { world.dispose(); }
+}
+
+/** Ways a hinge, a slider, a ball joint and a wheel hold a steady load: with a motor, a stop, a spring or their locked directions. */
+export const REACTION_CASES = [
+  {type: 'revolute', hold: 'motor'}, {type: 'revolute', hold: 'lower stop'}, {type: 'revolute', hold: 'upper stop'},
+  {type: 'prismatic', hold: 'motor'}, {type: 'prismatic', hold: 'lower stop'}, {type: 'prismatic', hold: 'upper stop'},
+  {type: 'spherical', hold: 'motor'}, {type: 'spherical', hold: 'cone and lower twist stop'}, {type: 'spherical', hold: 'cone and upper twist stop'},
+  {type: 'wheel', hold: 'lower stop'}, {type: 'wheel', hold: 'upper stop'}, {type: 'wheel', hold: 'steering spring'},
+];
+const REACTION_JOINTS = {
+  motor: () => ({motor: {speed: 0, maxForce: 500}}),
+  'lower stop': () => ({limits: {lower: 0, upper: 1}}), 'upper stop': () => ({limits: {lower: -1, upper: 0}}),
+  'cone and lower twist stop': () => ({coneAngle: 0.3, limits: {lower: 0, upper: 1}}), 'cone and upper twist stop': () => ({coneAngle: 0.3, limits: {lower: -1, upper: 0}}),
+  'steering spring': () => ({limits: {lower: 0, upper: 1}, steering: {angle: 0, hertz: 30, dampingRatio: 1, maxTorque: 500}}),
+};
+/**
+ * What a joint reports at rest. `count` blocks are held by joints whose axes point all over the sphere, each on a turned
+ * static body, in zero gravity, and every block carries a steady force and torque that both have a part along the joint's
+ * axis and a part across it. At rest a joint must report the opposite of the load, whichever motor, stop, spring or locked
+ * direction holds each part. Returns the largest error as a fraction of the load, for the reading and for the joint events
+ * (every even joint has a force threshold 5% under its load and reports in every step, every odd one 5% over it and stays
+ * quiet), and whether a world restored from a checkpoint reads the same.
+ */
+export async function jointReactions(K, {type, hold}, {count = 40, axial = 97, across = 60} = {}) {
+  const world = await newWorld(K, {gravity: [0, 0, 0]});
+  try {
+    const next = random(7), joints = [], along = hold.includes('lower') || hold === 'steering spring' ? -1 : 1;
+    // Hinges turn about their frame's z axis and ball joints have their cone about it; sliders and suspensions travel along x.
+    const own = type === 'revolute' || type === 'spherical' ? [0, 0, 1] : [1, 0, 0];
+    const aim = to => { const c = cross(own, to), w = 1 + dot(own, to), n = Math.hypot(...c, w); return [c[0] / n, c[1] / n, c[2] / n, w / n]; };
+    const unit = v => scale(v, 1 / length(v));
+    for (let k = 0; k < count; k++) {
+      const z = 2 * next() - 1, a = 2 * Math.PI * next(), r = Math.sqrt(1 - z * z), axis = [r * Math.cos(a), r * Math.sin(a), z];
+      const side = unit(cross(axis, Math.abs(axis[0]) < 0.8 ? [1, 0, 0] : [0, 1, 0])), third = cross(axis, side), position = [3 * k, 0, 0];
+      const turned = axisAngle([next() - 0.5, next() - 0.5, next() - 0.5], 3 * next());
+      const base = world.createBody({type: 'static', shape: {kind: 'box', halfExtents: [0.1, 0.1, 0.1]}, position, rotation: turned});
+      const block = world.createBody({shape: {kind: 'box', halfExtents: [0.2, 0.2, 0.2]}, density: 156.25, position, neverSleeps: true, linearDamping: 5, angularDamping: 20});
+      const force = add(scale(axis, along * axial), side, across), load = length(force), loud = k % 2 === 0, frame = aim(axis);
+      // A wheel without steering is loaded across its axle only: see docs/RIGID_CORE.md, "What a joint reports".
+      const freeAxle = type === 'wheel' && hold !== 'steering spring', spin = rotate(frame, [0, 0, 1]);
+      const torque = add(scale(axis, along * axial * 0.5), freeAxle ? cross(spin, axis) : third, across * 0.5);
+      const joint = world.createJoint({type, bodyA: base, bodyB: block, frameA: {rotation: multiply(conjugate(turned), frame)}, frameB: {rotation: frame},
+        ...REACTION_JOINTS[hold](), ...(type === 'wheel' && !freeAxle ? {motor: {speed: 0, maxForce: 500}} : {}), thresholds: {force: load * (loud ? 0.95 : 1.05)}});
+      joints.push({joint, block, force, torque, loud, events: 0});
+    }
+    const push = () => { for (const j of joints) { world.applyForce(j.block, j.force); world.applyTorque(j.block, j.torque); } };
+    const off = (state, j) => Math.max(length(add(state.force, j.force)) / length(j.force), length(add(state.torque, j.torque)) / length(j.torque));
+    for (let i = 0; i < 6 * HZ; i++) { push(); world.step(); }
+    let eventError = 0;
+    world.onEvent(event => {
+      if (event.kind !== 'joint-overload') return;
+      const j = joints.find(j => j.joint.token === event.joint.token);
+      j.events++; eventError = Math.max(eventError, off(event, j));
+    });
+    const steps = 20;
+    for (let i = 0; i < steps; i++) { push(); world.step(); }
+    const states = joints.map(j => world.getJointState(j.joint)), error = Math.max(...joints.map((j, k) => off(states[k], j)));
+    const saved = world.checkpoint();
+    for (let i = 0; i < 5; i++) world.step();
+    world.restoreCheckpoint(saved);
+    const restored = joints.every((j, k) => { const s = world.getJointState(j.joint); return [...s.force, ...s.torque].every((v, i) => v === [...states[k].force, ...states[k].torque][i]); });
+    return {type, hold, count, error, eventError, steps, loud: joints.filter(j => j.loud).map(j => j.events), quiet: joints.filter(j => !j.loud).map(j => j.events), restored};
   } finally { world.dispose(); }
 }
 

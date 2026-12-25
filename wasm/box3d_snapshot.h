@@ -18,10 +18,16 @@ void b3w_snapshot_release(void* holder);
 void b3w_snapshot_tuning(b3WorldId world, float* out4);
 
 // The force (N) and torque (N m) a joint carried in the last sub-step, on body B, in world axes. As
-// b3Joint_GetConstraintForce and b3Joint_GetConstraintTorque, with two readings of Box3D v0.1.0 put right: a hinge's
-// torque about its axis (v0.1.0 adds it twice) and a slider's force (v0.1.0 puts the force along the slide on frame A's
-// z axis and the side forces on x and y, and adds the upper stop with the sign of the lower one). Both are fixed in
-// Box3D's main branch; when the pinned release moves past v0.1.0 this can go back to the two calls above.
+// b3Joint_GetConstraintForce and b3Joint_GetConstraintTorque, with these readings of Box3D v0.1.0 put right:
+//   hinge   torque about its axis added twice;
+//   slider  force on the wrong axes and the upper stop's sign reversed; torque turned by frame A a second time;
+//   ball    the cone's torque with its sign reversed, the twist stops' torque on the wrong axis;
+//   wheel   force on the wrong axes, a suspension limit (m) added to it as if it were an impulse; torque without the
+//           steering and the parts across the spin axis.
+// Box3D's main branch computes them this way; when the pinned release moves past v0.1.0 this can go back to the
+// two calls above. The thresholds of joint events are Box3D's own check and are not changed here.
+// One reading stays wrong: the motor torque of a wheel without steering. v0.1.0 applies that motor's impulse twice at the
+// start of each sub-step, so the motor delivers up to twice its limit and the impulse it keeps is not the one it applied.
 void b3w_joint_reaction(b3JointId id, b3Vec3* force, b3Vec3* torque);
 
 #endif

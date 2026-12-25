@@ -42,6 +42,17 @@ test('a threshold without `breakable` reports joint-overload in every step it is
   within(r.details.forceThreshold, 2 * r.weight, 1e-6, 'threshold read back'); assert.equal(r.details.breakable, false);
 });
 
+test('hinges, sliders, ball joints and wheels report the force and torque they carry, on any axis and whatever holds the load', async t => {
+  for (const c of S.REACTION_CASES) {
+    const r = await S.jointReactions(K, c), label = `${r.type}, ${r.hold}`;
+    t.diagnostic(`${label}: largest error over ${r.count} axes ${(r.error * 100).toFixed(4)}% of the load, in events ${(r.eventError * 100).toFixed(4)}%`);
+    assert.ok(r.error < 1e-3, `${label}: reading off by ${r.error}`);
+    assert.ok(r.eventError < 1e-3, `${label}: event off by ${r.eventError}`);
+    assert.ok(r.loud.every(n => n === r.steps) && r.quiet.every(n => n === 0), `${label}: events in every step over the force threshold and in none under it`);
+    assert.ok(r.restored, `${label}: a restored world reads the same`);
+  }
+});
+
 test('motor joint: velocity drives ramp at F / m and torque / I and hold their targets; springs oscillate at their frequency', async t => {
   const r = await S.motorJoint(K);
   t.diagnostic(`linear: reached ${r.speed} m/s after ${r.reachedAt.toFixed(4)} s (m v / F = ${r.rampTime.toFixed(4)} s), holds ${r.held}; spin: ${r.spin} rad/s after ${r.spinReachedAt.toFixed(4)} s (I w / tau = ${r.spinRampTime.toFixed(4)} s)`);

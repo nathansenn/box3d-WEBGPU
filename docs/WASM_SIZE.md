@@ -18,6 +18,9 @@ Bytes; gzip is zlib level 9 (what `packages/box3d-kit/scripts/pack-smoke.mjs` me
 The budgets in `pack-smoke.mjs` (run by `npm run test:pack`, part of the pull-request gate) are now 650 KiB raw and
 256 KiB gzip for `box3d.wasm` and 12 KiB for `box3d.js`; 660 KiB, 262 KiB and 19 KiB for the pthread artifact.
 
+The "Now" columns are those of 2026-11-23. Since 2026-12-25 the bridge also corrects the joint readings
+([RIGID_CORE.md](RIGID_CORE.md#5-joints-motor-parallel-filter-events-and-breaking)): `box3d.wasm` 589,982 bytes (251,975 gzip), `box3d-mt.wasm` 600,933 (258,069).
+
 ## What the bytes were
 
 99 % of the file is code (717,960 of 725,529 bytes; the data segments are 5.4 KiB). By function, in a build that keeps

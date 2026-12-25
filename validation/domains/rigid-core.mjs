@@ -223,6 +223,7 @@ const JOINTS = 'packages/box3d-kit/test/v22-rigid-joints.test.mjs';
 const TJ = {
   weld: 'a breakable weld breaks when the force, or the torque, it carries reaches its threshold',
   overload: 'a threshold without `breakable` reports joint-overload in every step it is exceeded, and the joint stays',
+  reactions: 'hinges, sliders, ball joints and wheels report the force and torque they carry, on any axis and whatever holds the load',
   motor: 'motor joint: velocity drives ramp at F / m and torque / I and hold their targets; springs oscillate at their frequency',
   sag: 'motor joint spring under gravity: the sag is g / (2 pi f)^2 whatever the mass',
   parallel: 'parallel joint: a tilted body swings about the aligned axis at the spring frequency',
@@ -232,6 +233,12 @@ const TJ = {
 const breakForce = () => run('joints/break-force', (S, K) => S.breakableWeld(K));
 const breakTorque = () => run('joints/break-torque', (S, K) => S.breakableWeld(K, {arm: 0.5, threshold: 100}));
 const overload = () => run('joints/overload', (S, K) => S.overloadEvents(K));
+/** Largest error of a joint type's reading, as a fraction of the load, over every way it can hold one. */
+const reactions = type => run(`joints/reactions/${type}`, async (S, K) => {
+  let worst = 0;
+  for (const c of S.REACTION_CASES.filter(c => c.type === type)) worst = Math.max(worst, (await S.jointReactions(K, c)).error);
+  return worst;
+});
 const motor = () => run('joints/motor', (S, K) => S.motorJoint(K));
 const motorSag = () => run('joints/sag', (S, K) => S.motorSpringSag(K));
 const parallel = () => run('joints/parallel', (S, K) => S.parallelJoint(K));
@@ -247,6 +254,10 @@ const jointCases = defineCases('rigid-core', JOINTS, [
     reference: {formula: 'M = (m g + F) a = torque threshold', value: 100}, tolerance: absolute(0.375), measure: async () => (await breakTorque()).load},
   {id: 'rigid-core.joint.reaction', title: 'Weld: reported reaction force', quantity: 'force the weld reports one step before it broke, against the load it carried', unit: 'N', test: TJ.weld,
     reference: {formula: 'F = m g + applied force', value: null}, tolerance: relative(2e-3), measure: async () => { const r = await breakForce(); return {value: r.reported, reference: r.carriedBefore}; }},
+  ...[['revolute', 'Hinge', 'held by its motor and by each stop'], ['prismatic', 'Slider', 'held by its motor and by each stop'],
+    ['spherical', 'Ball joint', 'held by its motor and by its cone and twist stops'], ['wheel', 'Wheel joint', 'on each suspension stop, and with steering and a spin motor']].map(([type, name, how]) => (
+    {id: `rigid-core.joint.reaction-${type}`, title: `${name}: reported force and torque`, quantity: `largest error of the reported force and torque under a steady load along and across the axis, as a fraction of the load; 40 axes, ${how}`, unit: '1', test: TJ.reactions,
+      reference: {formula: 'reaction = -(applied force, applied torque)', value: 0}, tolerance: upper(1e-3), measure: () => reactions(type)})),
   {id: 'rigid-core.joint.overload-events', title: 'Joint events: one per step over the threshold', quantity: 'joint-overload events while a weld carries 2.5 weights against a threshold of 2 for 120 steps', unit: 'events', test: TJ.overload,
     reference: {formula: 'N = steps over the threshold', value: 120}, tolerance: absolute(0), measure: async () => (await overload()).loud},
   {id: 'rigid-core.joint.overload-quiet', title: 'Joint events: none below the threshold', quantity: 'joint-overload events in the 240 steps the weld carries one weight', unit: 'events', test: TJ.overload,
