@@ -278,3 +278,25 @@ void* b3w_snapshot_restore(b3WorldId worldId, const uint8_t* data, int size)
 	b3w_clear_events(world);
 	return holder;
 }
+
+void b3w_joint_reaction(b3JointId id, b3Vec3* force, b3Vec3* torque)
+{
+    *force = b3Joint_GetConstraintForce(id);
+    *torque = b3Joint_GetConstraintTorque(id);
+    const b3JointType type = b3Joint_GetType(id);
+    if (type != b3_revoluteJoint && type != b3_prismaticJoint) return;
+    b3World* world = b3GetWorld(id.world0);
+    const b3JointSim* base = b3GetJointSim(world, b3GetJointFullId(world, id));
+    const b3Quat frame = b3MulQuat(b3GetBodyTransform(world, base->bodyIdA).q, base->localFrameA.q);
+    if (type == b3_revoluteJoint)
+    {
+        const b3RevoluteJoint* joint = &base->revoluteJoint;
+        const float axial = joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse;
+        *torque = b3MulAdd(*torque, -world->inv_h * axial, b3RotateVector(frame, b3Vec3_axisZ));
+        return;
+    }
+    const b3PrismaticJoint* joint = &base->prismaticJoint;
+    const b3Vec3 impulse = { joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse,
+        joint->perpImpulse.x, joint->perpImpulse.y };
+    *force = b3RotateVector(frame, b3MulSV(world->inv_h, impulse));
+}

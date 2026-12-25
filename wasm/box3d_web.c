@@ -3251,7 +3251,8 @@ B3W_EXPORT int b3w_world_get_joint_state(uint32_t worldHandle, uint64_t jointHan
         case b3_filterJoint: code = 8.0f; break;
         default: break;
     }
-    b3Vec3 force = b3Joint_GetConstraintForce(id), torque = b3Joint_GetConstraintTorque(id);
+    b3Vec3 force, torque;
+    b3w_joint_reaction(id, &force, &torque);
     out8[0] = value; out8[1] = code;
     out8[2] = force.x; out8[3] = force.y; out8[4] = force.z;
     out8[5] = torque.x; out8[6] = torque.y; out8[7] = torque.z;
@@ -3507,7 +3508,8 @@ static void b3w_ctx_after_step(B3WContext* ctx)
         record->joint = b3StoreJointId(id);
         record->bodyA = b3Joint_GetBodyA(id);
         record->bodyB = b3Joint_GetBodyB(id);
-        const b3Vec3 force = b3Joint_GetConstraintForce(id), torque = b3Joint_GetConstraintTorque(id);
+        b3Vec3 force, torque;
+        b3w_joint_reaction(id, &force, &torque);
         record->force[0] = force.x; record->force[1] = force.y; record->force[2] = force.z;
         record->torque[0] = torque.x; record->torque[1] = torque.y; record->torque[2] = torque.z;
         record->broke = (b3w_ctx_get_joint_flags(ctx, id) & 1u) != 0u ? 1u : 0u;

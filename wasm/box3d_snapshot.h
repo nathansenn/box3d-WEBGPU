@@ -17,4 +17,11 @@ void b3w_snapshot_release(void* holder);
 /** The world settings Box3D has no getter for. out4: contact hertz, contact damping ratio, contact push-out speed, speculative margin on (0/1). */
 void b3w_snapshot_tuning(b3WorldId world, float* out4);
 
+// The force (N) and torque (N m) a joint carried in the last sub-step, on body B, in world axes. As
+// b3Joint_GetConstraintForce and b3Joint_GetConstraintTorque, with two readings of Box3D v0.1.0 put right: a hinge's
+// torque about its axis (v0.1.0 adds it twice) and a slider's force (v0.1.0 puts the force along the slide on frame A's
+// z axis and the side forces on x and y, and adds the upper stop with the sign of the lower one). Both are fixed in
+// Box3D's main branch; when the pinned release moves past v0.1.0 this can go back to the two calls above.
+void b3w_joint_reaction(b3JointId id, b3Vec3* force, b3Vec3* torque);
+
 #endif
