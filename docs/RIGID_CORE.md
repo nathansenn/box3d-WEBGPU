@@ -312,6 +312,25 @@ after a checkpoint (the flags travel in the checkpoint).
 (how far the joint is from holding), the thresholds, and per type: angle, limits, motor torque, travel and speed,
 cone angle, wheel spin, steering angle and suspension travel.
 
+### What a joint reports
+
+The force (N) and torque (N m) of `getJointState` and of the joint events are what the joint puts on body B, in world
+axes, in the last sub-step; body A gets the opposite. A block at rest under a load therefore reads minus the load,
+whichever motor, stop, spring or locked direction holds it.
+
+Box3D v0.1.0 gets four of these readings wrong, and the bridge puts them right from the solver's own impulses
+(`b3w_joint_reaction` in `wasm/box3d_snapshot.c`), as Box3D's main branch now does. Kit 0.9.0 and earlier report them as
+v0.1.0 does:
+
+| Joint | Reading of v0.1.0 |
+|---|---|
+| Hinge | torque about its axis counted twice |
+| Slider | force on the wrong axes, the upper stop with its sign reversed; torque turned by frame A a second time |
+| Ball joint | the cone's torque with its sign reversed, the twist stops' torque on the wrong axis |
+| Wheel joint | force on the wrong axes, with a suspension limit in metres added to it; torque without the steering and the parts across the axle |
+
+Only the readings change: how bodies move, and when joints break, are the same bit for bit.
+
 ### Measured
 
 | Quantity | Closed form | Measured | Held to |
@@ -319,6 +338,7 @@ cone angle, wheel spin, steering angle and suspension travel.
 | Breakable weld, threshold 500 N, load growing by 0.25 N per step | breaks at 500 N | whole at 500.10 N, broke at 500.35 N | ± 0.75 N |
 | Breakable weld holding a block 0.5 m to the side, threshold 100 N m | breaks at 100 N m | whole at 99.925 N m, broke at 100.05 N m | ± 0.375 N m |
 | Reaction force a weld reports | weight + applied force | within 0.2% | 0.2% |
+| Force and torque of hinges, sliders, ball joints and wheels under a steady load, 12 ways to hold it on 40 axes each | minus the load | within 0.001% | 0.1% |
 | `joint-overload` events while over the threshold for 120 steps / while under | 120 / 0 | 120 / 0 | exact |
 | Motor joint, 200 N velocity drive to 3 m/s on 65.4 kg | m v / F = 0.9817 s | 0.9833 s, then holds 3.0000 m/s | 2 steps; 0.01% |
 | Motor joint, 3 N m spin drive to 4 rad/s | I ω / τ = 2.1817 s | 2.1833 s | 2 steps |
@@ -334,6 +354,13 @@ cone angle, wheel spin, steering angle and suspension travel.
 
 - A joint's force is evaluated at every sub-step. A short impact can break a joint whose mean load over the step
   is below its threshold; choose thresholds with the sub-step in mind.
+- **Torque thresholds that bend a hinge, a parallel joint or a wheel.** Box3D v0.1.0 compares the threshold with another
+  number than the torque it carries: across a hinge's axis, and on a parallel joint, it counts the torque twice, so a
+  threshold of 100 N m trips at 50; across a wheel's axle it does not count it at all. Torque about the hinge's or the
+  wheel's own axis, force thresholds, and welds, sliders and ball joints are right.
+- **The motor of a wheel joint without `steering`** turns the wheel with up to twice its `maxForce` (19.9 N m measured
+  for a limit of 10), and the motor torque reported for it is not the one it delivers: v0.1.0 applies its impulse twice
+  at the start of each sub-step. Give the joint `steering: {angle: 0, ...}` with zero limits, as `Vehicle` does.
 - Box3D's springs are integrated implicitly: frequencies hold to 0.2%, but an undamped spring loses amplitude
   (a numerical damping ratio of about 0.008 at 240 Hz with 4 sub-steps).
 - When a joint other than a filter joint is removed or breaks, two bodies that were overlapping start to collide

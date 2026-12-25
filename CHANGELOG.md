@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — 2026-12-25 — Joints report the force and torque they carry
+
+- **Joint readings (`wasm/box3d_snapshot.c`, `b3w_joint_reaction`; `getJointState`, `joint-overload` and `joint-break` events):** four readings of Box3D v0.1.0 are put right from the solver's impulses, as Box3D's main branch does: a hinge's torque about its axis (counted twice), a slider's force (wrong axes, upper stop reversed) and torque (turned twice), a ball joint's cone and twist torque, a wheel joint's force and torque. Checked on 40 axes for 12 ways to hold a load: within 0.001% of the load, where the shipped build was off by 85% to 815% in 11 of them. Motion, breaking, `exactHash()` and checkpoints are the same bit for bit (11,520 steps, 23,464 joint events compared). `box3d.wasm` and `box3d-mt.wasm` rebuilt; the loaders are unchanged.
+- **Found and written down, not changed (docs/RIGID_CORE.md, section 5, Limits):** torque thresholds count bending of a hinge or a parallel joint twice and bending of a wheel joint not at all; the motor of a wheel joint without steering delivers up to twice its limit.
+
 ## Unreleased — 2026-11-30 — The canopy tears along the weave instead of bursting
 
 - **Cloth tearing splits the mesh** (`src/engine/cloth.ts`): an edge opens where the yarns across it reach their strength (at a crack tip, from the nodal force that holds the tip together), one edge per node per step, a new tear only when none is growing; the nodes a cut separates are duplicated. No triangle is removed: mass and momentum are kept, tears run along the warp and the weft (as in biaxial and central-slit tests of PVC-coated fabric) and stop at cables and corner plates. `tornCount`/`tornMask` become `cutCount`, `tearLength`, `cutMask`; new `cutEdge`, `setExtraMass`. docs/CLOTH.md.

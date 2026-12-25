@@ -5,8 +5,8 @@
  "generatedBy": "node scripts/validation-report.mjs",
  "digits": 9,
  "totals": {
-  "cases": 827,
-  "passed": 827,
+  "cases": 831,
+  "passed": 831,
   "failed": 0,
   "domains": 24
  },
@@ -47,12 +47,13 @@
     "Continuous collision is checked for spheres against boxes. Fast rotation (a spinning thin bar) is not swept by Box3D and is not checked; kinematic bodies are not swept against static ones.",
     "The vehicle has rigid sphere wheels with Coulomb friction: no tyre model (slip curves, camber, load sensitivity), no drivetrain (gears, differential, engine curve), no anti-roll bars. Handling at speed, roll-over and jumps are not checked against references.",
     "Breaking is checked for a weld under a slowly growing static load. A joint breaks on the force or torque of a sub-step, so a short impact can break a joint whose mean load over the step is below its threshold; impact breaking has no reference row.",
+    "Torque thresholds of hinges, parallel joints and wheel joints, and the motor of a wheel joint without steering, are known to be wrong in Box3D v0.1.0 (docs/RIGID_CORE.md, section 5, Limits) and have no row.",
     "One build on one machine; no cross-device determinism matrix.",
     "The example scenes are checked at a few closed-form points (stairs, jump, sag, ray lengths, the bridge at rest); the rest of what they do (a lap of the course, the wreck of the bridge) is asserted as ranges and as determinism, not against a reference.",
     "Piles of thousands of bodies are checked for stability (containment, energy, overlap) in packages/box3d-kit/test/v22-rigid-scale.test.mjs, not against a reference: only the pyramid has closed-form rows. Step times are measured by scripts/rigid-scale-benchmark.mjs and never asserted."
    ],
-   "cases": 110,
-   "passed": 110
+   "cases": 114,
+   "passed": 114
   },
   {
    "id": "water-coupling",
@@ -3424,6 +3425,118 @@
     "measured": "500.1",
     "error": "+7.32e-8 rel.",
     "tolerance": "±0.2%"
+   }
+  },
+  {
+   "id": "rigid-core.joint.reaction-revolute",
+   "domain": "rigid-core",
+   "title": "Hinge: reported force and torque",
+   "quantity": "largest error of the reported force and torque under a steady load along and across the axis, as a fraction of the load; 40 axes, held by its motor and by each stop",
+   "unit": "1",
+   "formula": "reaction = -(applied force, applied torque)",
+   "reference": 0,
+   "measured": 1.87293511e-7,
+   "error": 1.87293511e-7,
+   "relativeError": null,
+   "tolerance": {
+    "kind": "upper",
+    "value": 0.001
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "hinges, sliders, ball joints and wheels report the force and torque they carry, on any axis and whatever holds the load",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "0",
+    "measured": "1.872935e-7",
+    "error": "+1.87e-7",
+    "tolerance": "at most 0.001 above the reference"
+   }
+  },
+  {
+   "id": "rigid-core.joint.reaction-prismatic",
+   "domain": "rigid-core",
+   "title": "Slider: reported force and torque",
+   "quantity": "largest error of the reported force and torque under a steady load along and across the axis, as a fraction of the load; 40 axes, held by its motor and by each stop",
+   "unit": "1",
+   "formula": "reaction = -(applied force, applied torque)",
+   "reference": 0,
+   "measured": 2.72006536e-7,
+   "error": 2.72006536e-7,
+   "relativeError": null,
+   "tolerance": {
+    "kind": "upper",
+    "value": 0.001
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "hinges, sliders, ball joints and wheels report the force and torque they carry, on any axis and whatever holds the load",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "0",
+    "measured": "2.720065e-7",
+    "error": "+2.72e-7",
+    "tolerance": "at most 0.001 above the reference"
+   }
+  },
+  {
+   "id": "rigid-core.joint.reaction-spherical",
+   "domain": "rigid-core",
+   "title": "Ball joint: reported force and torque",
+   "quantity": "largest error of the reported force and torque under a steady load along and across the axis, as a fraction of the load; 40 axes, held by its motor and by its cone and twist stops",
+   "unit": "1",
+   "formula": "reaction = -(applied force, applied torque)",
+   "reference": 0,
+   "measured": 1.84788995e-7,
+   "error": 1.84788995e-7,
+   "relativeError": null,
+   "tolerance": {
+    "kind": "upper",
+    "value": 0.001
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "hinges, sliders, ball joints and wheels report the force and torque they carry, on any axis and whatever holds the load",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "0",
+    "measured": "1.84789e-7",
+    "error": "+1.85e-7",
+    "tolerance": "at most 0.001 above the reference"
+   }
+  },
+  {
+   "id": "rigid-core.joint.reaction-wheel",
+   "domain": "rigid-core",
+   "title": "Wheel joint: reported force and torque",
+   "quantity": "largest error of the reported force and torque under a steady load along and across the axis, as a fraction of the load; 40 axes, on each suspension stop, and with steering and a spin motor",
+   "unit": "1",
+   "formula": "reaction = -(applied force, applied torque)",
+   "reference": 0,
+   "measured": 0.00000681069326,
+   "error": 0.00000681069326,
+   "relativeError": null,
+   "tolerance": {
+    "kind": "upper",
+    "value": 0.001
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "hinges, sliders, ball joints and wheels report the force and torque they carry, on any axis and whatever holds the load",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "0",
+    "measured": "6.810693e-6",
+    "error": "+6.81e-6",
+    "tolerance": "at most 0.001 above the reference"
    }
   },
   {
