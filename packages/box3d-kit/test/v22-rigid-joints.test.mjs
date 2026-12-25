@@ -53,6 +53,25 @@ test('hinges, sliders, ball joints and wheels report the force and torque they c
   }
 });
 
+test('a torque threshold trips at the torque it states, about every axis along which a joint carries torque', async t => {
+  for (const joint of S.TORQUE_JOINTS) for (const axis of joint.axes) {
+    const tripped = await S.torqueThreshold(K, joint, axis), label = `${joint.type}${joint.steering ? ' with steering' : ''}, about ${axis}`;
+    t.diagnostic(`${label}: threshold 100 N m trips at ${tripped?.toFixed(1)}`);
+    assert.ok(tripped !== null, `${label}: never tripped`);
+    near(tripped, 100, 0.5, label);
+  }
+});
+
+test('the motor of a wheel joint delivers its torque limit and holds a load, with and without steering', async t => {
+  for (const steering of [false, true]) {
+    const r = await S.wheelMotor(K, {steering}), label = steering ? 'with steering' : 'without steering';
+    t.diagnostic(`${label}: delivers ${r.delivered.toFixed(3)} N m of ${r.limit}, reports ${r.reported.toFixed(3)}; holding ${r.load} N m it reports ${r.heldLowest.toFixed(3)} to ${r.heldHighest.toFixed(3)}`);
+    within(r.delivered, r.limit, 1e-3, `${label}: delivered torque`); within(r.reported, r.limit, 1e-3, `${label}: reported torque`);
+    within(r.heldLowest, r.load, 1e-3, `${label}: lowest reading while holding`); within(r.heldHighest, r.load, 1e-3, `${label}: highest reading while holding`);
+    assert.ok(r.heldSpeed < 1e-4, `${label}: the load does not turn`);
+  }
+});
+
 test('motor joint: velocity drives ramp at F / m and torque / I and hold their targets; springs oscillate at their frequency', async t => {
   const r = await S.motorJoint(K);
   t.diagnostic(`linear: reached ${r.speed} m/s after ${r.reachedAt.toFixed(4)} s (m v / F = ${r.rampTime.toFixed(4)} s), holds ${r.held}; spin: ${r.spin} rad/s after ${r.spinReachedAt.toFixed(4)} s (I w / tau = ${r.spinRampTime.toFixed(4)} s)`);

@@ -793,11 +793,9 @@ export async function jointReactions(K, {type, hold}, {count = 40, axial = 97, a
       const base = world.createBody({type: 'static', shape: {kind: 'box', halfExtents: [0.1, 0.1, 0.1]}, position, rotation: turned});
       const block = world.createBody({shape: {kind: 'box', halfExtents: [0.2, 0.2, 0.2]}, density: 156.25, position, neverSleeps: true, linearDamping: 5, angularDamping: 20});
       const force = add(scale(axis, along * axial), side, across), load = length(force), loud = k % 2 === 0, frame = aim(axis);
-      // A wheel without steering is loaded across its axle only: see docs/RIGID_CORE.md, "What a joint reports".
-      const freeAxle = type === 'wheel' && hold !== 'steering spring', spin = rotate(frame, [0, 0, 1]);
-      const torque = add(scale(axis, along * axial * 0.5), freeAxle ? cross(spin, axis) : third, across * 0.5);
+      const torque = add(scale(axis, along * axial * 0.5), third, across * 0.5);
       const joint = world.createJoint({type, bodyA: base, bodyB: block, frameA: {rotation: multiply(conjugate(turned), frame)}, frameB: {rotation: frame},
-        ...REACTION_JOINTS[hold](), ...(type === 'wheel' && !freeAxle ? {motor: {speed: 0, maxForce: 500}} : {}), thresholds: {force: load * (loud ? 0.95 : 1.05)}});
+        ...REACTION_JOINTS[hold](), ...(type === 'wheel' ? {motor: {speed: 0, maxForce: 500}} : {}), thresholds: {force: load * (loud ? 0.95 : 1.05)}});
       joints.push({joint, block, force, torque, loud, events: 0});
     }
     const push = () => { for (const j of joints) { world.applyForce(j.block, j.force); world.applyTorque(j.block, j.torque); } };
@@ -817,6 +815,48 @@ export async function jointReactions(K, {type, hold}, {count = 40, axial = 97, a
     world.restoreCheckpoint(saved);
     const restored = joints.every((j, k) => { const s = world.getJointState(j.joint); return [...s.force, ...s.torque].every((v, i) => v === [...states[k].force, ...states[k].torque][i]); });
     return {type, hold, count, error, eventError, steps, loud: joints.filter(j => j.loud).map(j => j.events), quiet: joints.filter(j => !j.loud).map(j => j.events), restored};
+  } finally { world.dispose(); }
+}
+
+/** Joints that carry torque, and the axes of their frame along which they can: the motor or lock that holds each is on. */
+export const TORQUE_JOINTS = [
+  {type: 'weld', axes: 'xyz'}, {type: 'revolute', axes: 'xyz', motor: true}, {type: 'prismatic', axes: 'xyz'}, {type: 'spherical', axes: 'xyz', motor: true},
+  {type: 'wheel', axes: 'xyz', motor: true}, {type: 'wheel', axes: 'xyz', motor: true, steering: true}, {type: 'parallel', axes: 'xy'},
+];
+/**
+ * The torque at which a joint's torque threshold trips: a torque about one axis of the joint's frame grows by 0.1 N m per
+ * step until the joint reports an overload. Returns the torque it carried then, or null when it never did (up to 2.5
+ * times the threshold).
+ */
+export async function torqueThreshold(K, {type, motor = false, steering = false}, axis, {threshold = 100} = {}) {
+  const world = await newWorld(K, {gravity: [0, 0, 0]});
+  try {
+    const block = world.createBody({shape: {kind: 'box', halfExtents: [0.2, 0.2, 0.2]}, density: 156.25, position: [0, 0, 0], neverSleeps: true, angularDamping: 5});
+    world.createJoint({type, bodyA: null, bodyB: block, thresholds: {torque: threshold}, ...(motor ? {motor: {speed: 0, maxForce: 1e4}} : {}),
+      ...(steering ? {steering: {angle: 0, hertz: 60, dampingRatio: 1, maxTorque: 1e4}} : {}), ...(type === 'parallel' ? {spring: {hertz: 60, dampingRatio: 1}, maxTorque: 1e4} : {})});
+    let torque = 0, tripped = null;
+    world.onEvent(event => { if (event.kind === 'joint-overload') tripped ??= torque; });
+    for (let i = 0; tripped === null && torque < 2.5 * threshold; i++) { torque = 0.1 * i; world.applyTorque(block, ['x', 'y', 'z'].map(name => name === axis ? torque : 0)); world.step(); }
+    return tripped;
+  } finally { world.dispose(); }
+}
+
+/**
+ * The motor of a wheel joint with a torque limit, with and without steering: the torque it delivers while it spins up a
+ * free block (I times the angular acceleration), and what it reports while it holds the block against a steady torque.
+ */
+export async function wheelMotor(K, {steering = false, limit = 10, load = 8} = {}) {
+  const world = await newWorld(K, {gravity: [0, 0, 0]});
+  try {
+    const inertia = 10 * (0.4 ** 2 + 0.4 ** 2) / 12, steer = steering ? {steering: {angle: 0, hertz: 30, dampingRatio: 1, maxTorque: 500}} : {};
+    const make = (x, speed) => {
+      const block = world.createBody({shape: {kind: 'box', halfExtents: [0.2, 0.2, 0.2]}, density: 156.25, position: [x, 0, 0], neverSleeps: true});
+      return {block, joint: world.createJoint({type: 'wheel', bodyA: null, bodyB: block, frameA: {position: [x, 0, 0]}, motor: {speed, maxForce: limit}, ...steer})};
+    };
+    const spun = make(0, 1000), held = make(3, 0), steps = HZ / 4, readings = [];
+    for (let i = 0; i < steps; i++) { world.applyTorque(held.block, [0, 0, load]); world.step(); if (i >= steps - 20) readings.push(-world.getJointState(held.joint).torque[2]); }
+    return {limit, load, delivered: inertia * world.getState(spun.block).angularVelocity[2] / (steps * DT), reported: world.getJointState(spun.joint).torque[2],
+      heldLowest: Math.min(...readings), heldHighest: Math.max(...readings), heldSpeed: Math.abs(world.getState(held.block).angularVelocity[2])};
   } finally { world.dispose(); }
 }
 

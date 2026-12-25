@@ -1,9 +1,15 @@
 # Changelog
 
+## Unreleased — 2026-12-25 — Torque limits trip where they say, and a wheel motor keeps to its limit (ND-8, ND-9)
+
+- **Torque thresholds (ND-8):** Box3D v0.1.0 counted bending of a hinge or a parallel joint twice (100 N m tripped at 50) and bending of a wheel joint, and its steering, not at all. The solver now holds the torque the joint reports against its threshold: 100 N m trips at 100.0 to 100.2 for every joint type about every axis along which it carries torque.
+- **Wheel motor (ND-9):** the motor of a wheel joint without steering delivered up to twice its `maxForce` (19.96 N m measured for 10) and reported nothing useful while holding a load. It now delivers 10.000 and reports what it holds.
+- **What changes in a scene:** breakable hinges and parallel joints hold up to the torque they state, wheel joints with a torque threshold can come off by bending, and cars on wheel joints without steering accelerate with the torque they were given, half of what they had. `Vehicle` always steers and drives as before. Every other joint moves and breaks bit for bit as before. The car on terrain, saved and resumed, now drifts 0.0000016 m from the original run in 100 ticks instead of 0.00016.
+- **How:** `wasm/CMakeLists.txt` renames `b3GetJointReaction` and `b3WarmStartWheelJoint` where Box3D defines them, and `wasm/box3d_snapshot.c` replaces them, as Box3D's main branch does; Box3D's sources stay unmodified. `box3d.wasm` and `box3d-mt.wasm` rebuilt (591,233 and 602,185 bytes); the loaders are unchanged. Tests ND-8 and ND-9 in `tests/fuzz/native-defects.test.mjs`, two in `v22-rigid-joints.test.mjs`, five validation rows (836 of 836 pass).
+
 ## Unreleased — 2026-12-25 — Joints report the force and torque they carry
 
 - **Joint readings (`wasm/box3d_snapshot.c`, `b3w_joint_reaction`; `getJointState`, `joint-overload` and `joint-break` events):** four readings of Box3D v0.1.0 are put right from the solver's impulses, as Box3D's main branch does: a hinge's torque about its axis (counted twice), a slider's force (wrong axes, upper stop reversed) and torque (turned twice), a ball joint's cone and twist torque, a wheel joint's force and torque. Checked on 40 axes for 12 ways to hold a load: within 0.001% of the load, where the shipped build was off by 85% to 815% in 11 of them. Motion, breaking, `exactHash()` and checkpoints are the same bit for bit (11,520 steps, 23,464 joint events compared). `box3d.wasm` and `box3d-mt.wasm` rebuilt; the loaders are unchanged.
-- **Found and written down, not changed (docs/RIGID_CORE.md, section 5, Limits):** torque thresholds count bending of a hinge or a parallel joint twice and bending of a wheel joint not at all; the motor of a wheel joint without steering delivers up to twice its limit.
 
 ## Unreleased — 2026-11-30 — The canopy tears along the weave instead of bursting
 

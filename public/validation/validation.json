@@ -5,8 +5,8 @@
  "generatedBy": "node scripts/validation-report.mjs",
  "digits": 9,
  "totals": {
-  "cases": 831,
-  "passed": 831,
+  "cases": 836,
+  "passed": 836,
   "failed": 0,
   "domains": 24
  },
@@ -47,13 +47,12 @@
     "Continuous collision is checked for spheres against boxes. Fast rotation (a spinning thin bar) is not swept by Box3D and is not checked; kinematic bodies are not swept against static ones.",
     "The vehicle has rigid sphere wheels with Coulomb friction: no tyre model (slip curves, camber, load sensitivity), no drivetrain (gears, differential, engine curve), no anti-roll bars. Handling at speed, roll-over and jumps are not checked against references.",
     "Breaking is checked for a weld under a slowly growing static load. A joint breaks on the force or torque of a sub-step, so a short impact can break a joint whose mean load over the step is below its threshold; impact breaking has no reference row.",
-    "Torque thresholds of hinges, parallel joints and wheel joints, and the motor of a wheel joint without steering, are known to be wrong in Box3D v0.1.0 (docs/RIGID_CORE.md, section 5, Limits) and have no row.",
     "One build on one machine; no cross-device determinism matrix.",
     "The example scenes are checked at a few closed-form points (stairs, jump, sag, ray lengths, the bridge at rest); the rest of what they do (a lap of the course, the wreck of the bridge) is asserted as ranges and as determinism, not against a reference.",
     "Piles of thousands of bodies are checked for stability (containment, energy, overlap) in packages/box3d-kit/test/v22-rigid-scale.test.mjs, not against a reference: only the pyramid has closed-form rows. Step times are measured by scripts/rigid-scale-benchmark.mjs and never asserted."
    ],
-   "cases": 114,
-   "passed": 114
+   "cases": 119,
+   "passed": 119
   },
   {
    "id": "water-coupling",
@@ -3537,6 +3536,146 @@
     "measured": "6.810693e-6",
     "error": "+6.81e-6",
     "tolerance": "at most 0.001 above the reference"
+   }
+  },
+  {
+   "id": "rigid-core.joint.torque-threshold-revolute",
+   "domain": "rigid-core",
+   "title": "Hinge: torque threshold",
+   "quantity": "torque at which a threshold of 100 N m trips, about the axis where it is farthest off; the torque grows by 0.1 N m per step",
+   "unit": "N m",
+   "formula": "M = torque threshold",
+   "reference": 100,
+   "measured": 100.2,
+   "error": 0.2,
+   "relativeError": 0.002,
+   "tolerance": {
+    "kind": "absolute",
+    "value": 0.5
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "a torque threshold trips at the torque it states, about every axis along which a joint carries torque",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "100 N m",
+    "measured": "100.2",
+    "error": "+0.2",
+    "tolerance": "±0.5"
+   }
+  },
+  {
+   "id": "rigid-core.joint.torque-threshold-wheel",
+   "domain": "rigid-core",
+   "title": "Wheel joint: torque threshold",
+   "quantity": "torque at which a threshold of 100 N m trips, about the axis where it is farthest off; the torque grows by 0.1 N m per step",
+   "unit": "N m",
+   "formula": "M = torque threshold",
+   "reference": 100,
+   "measured": 100.2,
+   "error": 0.2,
+   "relativeError": 0.002,
+   "tolerance": {
+    "kind": "absolute",
+    "value": 0.5
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "a torque threshold trips at the torque it states, about every axis along which a joint carries torque",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "100 N m",
+    "measured": "100.2",
+    "error": "+0.2",
+    "tolerance": "±0.5"
+   }
+  },
+  {
+   "id": "rigid-core.joint.torque-threshold-parallel",
+   "domain": "rigid-core",
+   "title": "Parallel joint: torque threshold",
+   "quantity": "torque at which a threshold of 100 N m trips, about the axis where it is farthest off; the torque grows by 0.1 N m per step",
+   "unit": "N m",
+   "formula": "M = torque threshold",
+   "reference": 100,
+   "measured": 100,
+   "error": 0,
+   "relativeError": 0,
+   "tolerance": {
+    "kind": "absolute",
+    "value": 0.5
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "a torque threshold trips at the torque it states, about every axis along which a joint carries torque",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "100 N m",
+    "measured": "100",
+    "error": "0",
+    "tolerance": "±0.5"
+   }
+  },
+  {
+   "id": "rigid-core.joint.wheel-motor",
+   "domain": "rigid-core",
+   "title": "Wheel joint without steering: motor torque",
+   "quantity": "I times the angular acceleration of a free block under a wheel motor limited to 10 N m",
+   "unit": "N m",
+   "formula": "I dw/dt = torque limit",
+   "reference": 10,
+   "measured": 9.99999898,
+   "error": -0.0000010172526,
+   "relativeError": -1.0172526e-7,
+   "tolerance": {
+    "kind": "relative",
+    "value": 0.001
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "the motor of a wheel joint delivers its torque limit and holds a load, with and without steering",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "10 N m",
+    "measured": "9.999999",
+    "error": "-1.02e-7 rel.",
+    "tolerance": "±0.1%"
+   }
+  },
+  {
+   "id": "rigid-core.joint.wheel-motor-hold",
+   "domain": "rigid-core",
+   "title": "Wheel joint without steering: reported holding torque",
+   "quantity": "lowest motor torque reported in 20 steps while the motor holds 8 N m",
+   "unit": "N m",
+   "formula": "M = load",
+   "reference": 8,
+   "measured": 8,
+   "error": 0,
+   "relativeError": 0,
+   "tolerance": {
+    "kind": "relative",
+    "value": 0.001
+   },
+   "pass": true,
+   "source": {
+    "file": "packages/box3d-kit/test/v22-rigid-joints.test.mjs",
+    "test": "the motor of a wheel joint delivers its torque limit and holds a load, with and without steering",
+    "url": "https://github.com/nathansenn/box3d-WEBGPU/blob/main/packages/box3d-kit/test/v22-rigid-joints.test.mjs"
+   },
+   "text": {
+    "reference": "8 N m",
+    "measured": "8",
+    "error": "0%",
+    "tolerance": "±0.1%"
    }
   },
   {
@@ -8630,8 +8769,8 @@
    "unit": "m",
    "formula": "|x_resumed - x_original| = 0",
    "reference": 0,
-   "measured": 0.000162495689,
-   "error": 0.000162495689,
+   "measured": 0.00000160047073,
+   "error": 0.00000160047073,
    "relativeError": null,
    "tolerance": {
     "kind": "absolute",
@@ -8646,8 +8785,8 @@
    },
    "text": {
     "reference": "0 m",
-    "measured": "0.0001624957",
-    "error": "+0.000162",
+    "measured": "1.600471e-6",
+    "error": "+1.6e-6",
     "tolerance": "±0.005"
    }
   },

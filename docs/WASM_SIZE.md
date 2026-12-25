@@ -19,7 +19,8 @@ The budgets in `pack-smoke.mjs` (run by `npm run test:pack`, part of the pull-re
 256 KiB gzip for `box3d.wasm` and 12 KiB for `box3d.js`; 660 KiB, 262 KiB and 19 KiB for the pthread artifact.
 
 The "Now" columns are those of 2026-11-23. Since 2026-12-25 the bridge also corrects the joint readings
-([RIGID_CORE.md](RIGID_CORE.md#5-joints-motor-parallel-filter-events-and-breaking)): `box3d.wasm` 589,982 bytes (251,975 gzip), `box3d-mt.wasm` 600,933 (258,069).
+([RIGID_CORE.md](RIGID_CORE.md#5-joints-motor-parallel-filter-events-and-breaking)): `box3d.wasm` 589,982 bytes (251,975 gzip), `box3d-mt.wasm` 600,933 (258,069). With the two replaced
+functions of ND-8 and ND-9 (torque thresholds and the wheel motor, section 10 there): 591,233 (252,748) and 602,185 (258,892).
 
 ## What the bytes were
 
@@ -44,7 +45,7 @@ Three things in it never run, or run once:
 
 ## What was done
 
-Box3D's sources are not modified, and the code a step, a query or a per-frame call runs keeps `-O3`.
+Box3D's sources are not modified (two of its functions are renamed and replaced, see `wasm/CMakeLists.txt`), and the code a step, a query or a per-frame call runs keeps `-O3`.
 
 | Step | `box3d.wasm` raw | gzip |
 |---|---:|---:|

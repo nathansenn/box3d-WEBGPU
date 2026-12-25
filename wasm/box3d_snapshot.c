@@ -285,6 +285,19 @@ static b3Vec3 b3w_perp_axis(b3Quat quatA, b3Quat relQ, b3Vec3 axis)
     return b3MulSV(0.5f, b3RotateVector(quatA, b3Add(b3MulSV(relQ.s, axis), b3Cross(relQ.v, axis))));
 }
 
+// Angular impulses of a sub-step, each put back on the axis the solver applied it along (the b3WarmStart... functions).
+static b3Vec3 b3w_hinge_torque(const b3RevoluteJoint* joint)
+{
+    const float axial = joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse;
+    return b3Blend3(joint->perpImpulse.x, joint->perpAxisX, joint->perpImpulse.y, joint->perpAxisY, axial, joint->rotationAxisZ);
+}
+
+static b3Vec3 b3w_ball_torque(const b3SphericalJoint* joint)
+{
+    return b3Add(b3Add(joint->springImpulse, joint->motorImpulse),
+        b3Blend2(-joint->swingImpulse, joint->swingAxis, joint->lowerTwistImpulse - joint->upperTwistImpulse, joint->twistJacobian));
+}
+
 static b3Vec3 b3w_wheel_torque(const b3WheelJoint* joint, b3Quat quatA, b3Quat quatB)
 {
     if (b3DotQuat(quatA, quatB) < 0.0f) quatB = b3NegateQuat(quatB);
@@ -292,7 +305,6 @@ static b3Vec3 b3w_wheel_torque(const b3WheelJoint* joint, b3Quat quatA, b3Quat q
     const b3Vec3 spinAxis = b3RotateVector(quatB, b3Vec3_axisZ);
     if (!joint->enableSteering)
     {
-        // The motor's part of this is not reliable in v0.1.0, see the header.
         const b3Quat relQ = b3InvMulQuat(quatA, quatB);
         return b3Blend3(joint->angularImpulse.x, b3w_perp_axis(quatA, relQ, b3Vec3_axisX), joint->angularImpulse.y,
             b3w_perp_axis(quatA, relQ, b3Vec3_axisY), joint->spinImpulse, spinAxis);
@@ -311,15 +323,11 @@ void b3w_joint_reaction(b3JointId id, b3Vec3* force, b3Vec3* torque)
     b3World* world = b3GetWorld(id.world0);
     const b3JointSim* base = b3GetJointSim(world, b3GetJointFullId(world, id));
     const b3Quat quatA = b3MulQuat(b3GetBodyTransform(world, base->bodyIdA).q, base->localFrameA.q);
-    // Below, each impulse is put back on the axis the solver applied it along (the b3WarmStart... functions).
     switch (base->type)
     {
         case b3_revoluteJoint:
         {
-            const b3RevoluteJoint* joint = &base->revoluteJoint;
-            const float axial = joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse;
-            *torque = b3MulSV(world->inv_h,
-                b3Blend3(joint->perpImpulse.x, joint->perpAxisX, joint->perpImpulse.y, joint->perpAxisY, axial, joint->rotationAxisZ));
+            *torque = b3MulSV(world->inv_h, b3w_hinge_torque(&base->revoluteJoint));
             break;
         }
         case b3_prismaticJoint:
@@ -333,10 +341,7 @@ void b3w_joint_reaction(b3JointId id, b3Vec3* force, b3Vec3* torque)
         }
         case b3_sphericalJoint:
         {
-            const b3SphericalJoint* joint = &base->sphericalJoint;
-            const b3Vec3 held = b3Add(joint->springImpulse, joint->motorImpulse);
-            *torque = b3MulSV(world->inv_h, b3Add(held,
-                b3Blend2(-joint->swingImpulse, joint->swingAxis, joint->lowerTwistImpulse - joint->upperTwistImpulse, joint->twistJacobian)));
+            *torque = b3MulSV(world->inv_h, b3w_ball_torque(&base->sphericalJoint));
             break;
         }
         case b3_wheelJoint:
@@ -351,4 +356,65 @@ void b3w_joint_reaction(b3JointId id, b3Vec3* force, b3Vec3* torque)
         }
         default: break;
     }
+}
+
+// Replaced functions. wasm/CMakeLists.txt renames v0.1.0's own versions to b3w_upstream_..., so Box3D calls these two.
+
+void b3w_upstream_joint_reaction(b3World* world, b3JointSim* sim, float invTimeStep, float* force, float* torque);
+void b3w_upstream_warm_start_wheel(b3JointSim* base, b3StepContext* context);
+
+// The force and torque that the solver holds against a joint's thresholds. v0.1.0 adds up impulses along axes of length one
+// half as if they were unit vectors (a bent hinge or parallel joint counts twice), leaves the torque across a wheel's axle
+// and its steering out, and the springs of hinges and sliders, and turns a ball joint's cone torque round.
+void b3GetJointReaction(b3World* world, b3JointSim* sim, float invTimeStep, float* force, float* torque)
+{
+    b3w_upstream_joint_reaction(world, sim, invTimeStep, force, torque);
+    b3Vec3 impulse;
+    switch (sim->type)
+    {
+        case b3_revoluteJoint: impulse = b3w_hinge_torque(&sim->revoluteJoint); break;
+        case b3_sphericalJoint: impulse = b3w_ball_torque(&sim->sphericalJoint); break;
+        case b3_wheelJoint: impulse = b3w_wheel_torque(&sim->wheelJoint, sim->wheelJoint.frameA.q, sim->wheelJoint.frameB.q); break;
+        case b3_parallelJoint:
+        {
+            const b3ParallelJoint* joint = &sim->parallelJoint;
+            impulse = b3Blend2(joint->perpImpulse.x, joint->perpAxisX, joint->perpImpulse.y, joint->perpAxisY);
+            break;
+        }
+        case b3_prismaticJoint:
+        {
+            const b3PrismaticJoint* joint = &sim->prismaticJoint;
+            const b3Vec3 linear = { joint->springImpulse + joint->motorImpulse + joint->lowerImpulse - joint->upperImpulse,
+                joint->perpImpulse.x, joint->perpImpulse.y };
+            *force = b3Length(linear) * invTimeStep;
+            return;
+        }
+        default: return;
+    }
+    *torque = b3Length(impulse) * invTimeStep;
+}
+
+// v0.1.0 applies the motor impulse of a wheel without steering twice at the start of each sub-step, about each body's axle.
+// The motor then delivers up to twice its limit, and one that holds a load swings between none of it and all of it.
+void b3WarmStartWheelJoint(b3JointSim* base, b3StepContext* context)
+{
+    b3WheelJoint* joint = &base->wheelJoint;
+    if (joint->enableSteering || joint->spinImpulse == 0.0f)
+    {
+        b3w_upstream_warm_start_wheel(base, context);
+        return;
+    }
+    // Upstream's function without the motor, and the motor once, about the wheel's axle.
+    const float spin = joint->spinImpulse;
+    joint->spinImpulse = 0.0f;
+    b3w_upstream_warm_start_wheel(base, context);
+    joint->spinImpulse = spin;
+    b3BodyState* stateA = joint->indexA == B3_NULL_INDEX ? NULL : context->states + joint->indexA;
+    b3BodyState* stateB = joint->indexB == B3_NULL_INDEX ? NULL : context->states + joint->indexB;
+    const b3Quat quatB = stateB == NULL ? joint->frameB.q : b3MulQuat(stateB->deltaRotation, joint->frameB.q);
+    const b3Vec3 impulse = b3MulSV(spin, b3RotateVector(quatB, b3Vec3_axisZ));
+    if (stateA != NULL && (stateA->flags & b3_dynamicFlag))
+        stateA->angularVelocity = b3Sub(stateA->angularVelocity, b3MulMV(base->invIA, impulse));
+    if (stateB != NULL && (stateB->flags & b3_dynamicFlag))
+        stateB->angularVelocity = b3Add(stateB->angularVelocity, b3MulMV(base->invIB, impulse));
 }

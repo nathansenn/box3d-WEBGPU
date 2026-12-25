@@ -27,7 +27,7 @@
     "concreteReinforcementRig": true,
     "glassFractureStage": true,
     "checkpointSource": "wasm/box3d_snapshot.c",
-    "checkpointSha256": "5b6df755a0bb87a7842395eed3b7593d9c804ab88b09f0bf5534adf42426793a"
+    "checkpointSha256": "1edb9c0cdf734532aa941269d5675b971633f6a2707bd5b348c8163e13c6c66b"
   },
   "artifacts": {
     "box3d.js": {
@@ -35,8 +35,8 @@
       "sha256": "c17177712b58e7bf7701313bc652fa32d93f0c176b0ea323c15eb6ced93945e4"
     },
     "box3d.wasm": {
-      "bytes": 589982,
-      "sha256": "bf86869658d2df833f83dd2e6d1e4fdf4f90f62db5acbfd791cfb843ec3ad2db"
+      "bytes": 591233,
+      "sha256": "bd68491517891c074e6c7a5906eb2a64b7e572f4fc8733c254e6413836239cee"
     }
   },
   "validation": {
@@ -154,7 +154,7 @@
     "simd": true,
     "pthreads": false,
     "memoryGrowth": true,
-    "cmakeSha256": "c698a6a7b8759a1c4dddc03a0f5ef9989942e4ef80222d436345e821f02bf0a1",
+    "cmakeSha256": "e948d9bf16e2337a8b802e73a18e6339175036cf3c6768cab94f39519f7df340",
     "abortingMalloc": false,
     "coldFunctionsSha256": "2f8e60d47d9dc21fb7d9f76fbdf249c3e6c97ad881401f53df4ce5082c8fb467",
     "noRecordingSha256": "a44beac67f06fe693698ce714e5473e766b52ff2368a1ab92079fff9d8797e32",
@@ -173,7 +173,7 @@
     "sources": {
       "threadsSha256": "5785c8eb105440000ad2520149a6ebf6f6317dca3d4b5724011972861c57f2cb",
       "bridgeSha256": "067a70a531b5e1c5f3a1b10d31dffa926ae0b781be09ec59b926171a6f4a7617",
-      "cmakeSha256": "c698a6a7b8759a1c4dddc03a0f5ef9989942e4ef80222d436345e821f02bf0a1"
+      "cmakeSha256": "e948d9bf16e2337a8b802e73a18e6339175036cf3c6768cab94f39519f7df340"
     },
     "artifacts": {
       "box3d-mt.js": {
@@ -181,8 +181,8 @@
         "sha256": "601e70b7cfe0c62b71855a1cdd5750f9ffdab0d2fd68cfd1a614f7d88363c56e"
       },
       "box3d-mt.wasm": {
-        "bytes": 600933,
-        "sha256": "061483bcc60d5f8f204bda1aa57d565643559c7932612018ddeb5d253d8a97c1"
+        "bytes": 602185,
+        "sha256": "28be6ef7ee7cefd0527011d05095e3375c7a230686bc7a2c9f076b6b09c1f6e3"
       }
     },
     "build": {

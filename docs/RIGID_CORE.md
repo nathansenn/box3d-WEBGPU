@@ -329,7 +329,8 @@ v0.1.0 does:
 | Ball joint | the cone's torque with its sign reversed, the twist stops' torque on the wrong axis |
 | Wheel joint | force on the wrong axes, with a suspension limit in metres added to it; torque without the steering and the parts across the axle |
 
-Only the readings change: how bodies move, and when joints break, are the same bit for bit.
+These corrections change readings only. The two that change when joints break and how a wheel is driven are ND-8 and ND-9
+(section 10).
 
 ### Measured
 
@@ -339,6 +340,8 @@ Only the readings change: how bodies move, and when joints break, are the same b
 | Breakable weld holding a block 0.5 m to the side, threshold 100 N m | breaks at 100 N m | whole at 99.925 N m, broke at 100.05 N m | ± 0.375 N m |
 | Reaction force a weld reports | weight + applied force | within 0.2% | 0.2% |
 | Force and torque of hinges, sliders, ball joints and wheels under a steady load, 12 ways to hold it on 40 axes each | minus the load | within 0.001% | 0.1% |
+| Torque threshold of 100 N m, seven joints, every axis along which they carry torque | trips at 100 N m | 100.0 to 100.2 N m | ± 0.5 N m |
+| Wheel motor limited to 10 N m, without and with steering: torque it delivers | 10 N m | 10.000 and 10.000 N m | 0.1% |
 | `joint-overload` events while over the threshold for 120 steps / while under | 120 / 0 | 120 / 0 | exact |
 | Motor joint, 200 N velocity drive to 3 m/s on 65.4 kg | m v / F = 0.9817 s | 0.9833 s, then holds 3.0000 m/s | 2 steps; 0.01% |
 | Motor joint, 3 N m spin drive to 4 rad/s | I ω / τ = 2.1817 s | 2.1833 s | 2 steps |
@@ -354,13 +357,6 @@ Only the readings change: how bodies move, and when joints break, are the same b
 
 - A joint's force is evaluated at every sub-step. A short impact can break a joint whose mean load over the step
   is below its threshold; choose thresholds with the sub-step in mind.
-- **Torque thresholds that bend a hinge, a parallel joint or a wheel.** Box3D v0.1.0 compares the threshold with another
-  number than the torque it carries: across a hinge's axis, and on a parallel joint, it counts the torque twice, so a
-  threshold of 100 N m trips at 50; across a wheel's axle it does not count it at all. Torque about the hinge's or the
-  wheel's own axis, force thresholds, and welds, sliders and ball joints are right.
-- **The motor of a wheel joint without `steering`** turns the wheel with up to twice its `maxForce` (19.9 N m measured
-  for a limit of 10), and the motor torque reported for it is not the one it delivers: v0.1.0 applies its impulse twice
-  at the start of each sub-step. Give the joint `steering: {angle: 0, ...}` with zero limits, as `Vehicle` does.
 - Box3D's springs are integrated implicitly: frequencies hold to 0.2%, but an undamped spring loses amplitude
   (a numerical damping ratio of about 0.008 at 240 Hz with 4 sub-steps).
 - When a joint other than a filter joint is removed or breaks, two bodies that were overlapping start to collide
@@ -666,6 +662,23 @@ The fuzzers (`tests/fuzz`, docs/ROBUSTNESS.md) found defects in the native side.
   and is not attempted here. Until then: a mechanism that is exactly planar or exactly symmetric can step several
   times more slowly than the same mechanism slightly off, on x86.
 
+- **ND-8, torque thresholds that count the wrong torque.** The solver holds each joint's torque against its threshold
+  every sub-step (`b3GetJointReaction`). Box3D v0.1.0 adds up the impulses across a hinge's axis, and those of a parallel
+  joint, as if their axes had length one; they have length one half, so a threshold of 100 N m tripped at 50. Across a
+  wheel's axle, and for its steering, it counted nothing: that threshold never tripped. It also left out the springs of
+  hinges and sliders, and took a ball joint's cone torque with the wrong sign. A breakable hinge could therefore break at
+  half its stated torque, and a wheel never came off by bending. The bridge now gives the solver the size of the torque
+  the joint reports. Welds, motor joints and distance joints were right, and force thresholds change only for a slider with a spring.
+
+- **ND-9, the motor of a wheel joint without steering.** Box3D v0.1.0 applies the impulse this motor kept from the
+  sub-step before twice (`b3WarmStartWheelJoint`), so it drove the wheel with up to twice its `maxForce` (19.9 N m
+  measured for a limit of 10), and while it held a load its impulse swung between nothing and the whole load from one
+  sub-step to the next, which made its reported torque meaningless. The bridge applies it once. A wheel joint with `steering`, as every
+  `Vehicle` has, was right.
+
+  Both replace one function of Box3D: `wasm/CMakeLists.txt` renames v0.1.0's own version while it compiles the source
+  that defines it, and `wasm/box3d_snapshot.c` has the new one. Box3D's sources stay unmodified, and its main branch has
+  both fixes.
 ## Custom filter and pre-solve callbacks: not exposed
 
 Box3D can call the application for every candidate pair (`b3World_SetCustomFilterCallback`) and for every touching
