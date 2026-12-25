@@ -1,6 +1,6 @@
 // Defects the fuzzers found in the native side (Box3D, or the C bridge wasm/box3d_web.c).
 //
-// Each test states the correct behaviour. ND-1 to ND-6 are fixed in the C bridge (docs/RIGID_CORE.md, section 10;
+// Each test states the correct behaviour. ND-1 to ND-6, ND-8 and ND-9 are fixed in the C bridge (docs/RIGID_CORE.md, section 10;
 // packages/box3d-kit/test/v22-rigid-native.test.mjs checks the fixes in more detail) and their tests are ordinary
 // tests. A defect found later gets its test marked `todo` with the report, so it runs in the gate, shows as an expected
 // failure, and does not fail the run; when it passes, remove the `todo`. Severity: how bad it is for a caller who meets it.
@@ -29,6 +29,11 @@
 //                 writes the shape struct as it is, its restore clears the union. Body states were equal, so only byte
 //                 comparisons of checkpoints saw it. Fixed in wasm/box3d_snapshot.c: the image zeroes the bytes of the
 //                 union that the shape's kind does not use. Found by the misuse table after the rigid-core merge.
+//   ND-7          (open, in Box3D: steps that slow down on subnormal numbers) is a matter of time, not of results: no test.
+//   ND-8  medium  Torque thresholds counted bending of a hinge or a parallel joint twice, and bending of a wheel joint and its
+//                 steering not at all. Fixed: wasm/box3d_snapshot.c replaces b3GetJointReaction.
+//   ND-9  medium  The motor of a wheel joint without steering delivered up to twice its torque limit. Fixed:
+//                 wasm/box3d_snapshot.c replaces b3WarmStartWheelJoint.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {spawnSync} from 'node:child_process';
@@ -159,6 +164,33 @@ test('ND-6: restoring a checkpoint and taking it again gives the same bytes', as
     assert.deepEqual(world.checkpoint(), once);
     assert.deepEqual(once, before);
   } finally { world.dispose(); }
+});
+
+test('ND-8: a torque threshold trips when a bent hinge or wheel joint carries that torque, not before', () => {
+  for (const type of ['revolute', 'wheel']) {
+    const world = pool.createWorld();
+    try {
+      world.resetWorld({ground: false, gravity: [0, 0, 0]});
+      const block = world.createBody({shape: {kind: 'box', halfExtents: [0.2, 0.2, 0.2]}, density: 156.25, position: [0, 0, 0], neverSleeps: true, angularDamping: 5});
+      world.createJoint({type, bodyA: null, bodyB: block, thresholds: {torque: 100}});
+      const events = torque => { let seen = 0; for (let i = 0; i < 120; i++) { world.applyToBody(block, 'torque', [0, torque, 0]); world.step(1 / 240, 4); seen += world.collectEvents().events.filter(event => event.kind === 'joint-overload').length; } return seen; };
+      assert.equal(events(90), 0, `${type}: 90 N m across the axis is under the threshold`);
+      assert.ok(events(110) > 100, `${type}: 110 N m is over it`);
+    } finally { world.destroy(); }
+  }
+});
+
+test('ND-9: the motor of a wheel joint without steering delivers its torque limit, not twice that', () => {
+  const world = pool.createWorld();
+  try {
+    world.resetWorld({ground: false, gravity: [0, 0, 0]});
+    const block = world.createBody({shape: {kind: 'box', halfExtents: [0.2, 0.2, 0.2]}, density: 156.25, position: [0, 0, 0], neverSleeps: true});
+    world.createJoint({type: 'wheel', bodyA: null, bodyB: block, motor: {speed: 1000, maxForce: 10}});
+    for (let i = 0; i < 60; i++) world.step(1 / 240, 4);
+    // I = m (a^2 + b^2) / 12 = 0.26667 kg m^2, so 10 N m give 9.375 rad/s in a quarter of a second.
+    const spin = world.bodyState(block).angularVelocity[2];
+    assert.ok(Math.abs(spin - 9.375) < 0.01, `turns at ${spin} rad/s`);
+  } finally { world.destroy(); }
 });
 
 test('the guards for the defects above hold', () => {

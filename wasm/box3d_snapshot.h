@@ -25,9 +25,8 @@ void b3w_snapshot_tuning(b3WorldId world, float* out4);
 //   wheel   force on the wrong axes, a suspension limit (m) added to it as if it were an impulse; torque without the
 //           steering and the parts across the spin axis.
 // Box3D's main branch computes them this way; when the pinned release moves past v0.1.0 this can go back to the
-// two calls above. The thresholds of joint events are Box3D's own check and are not changed here.
-// One reading stays wrong: the motor torque of a wheel without steering. v0.1.0 applies that motor's impulse twice at the
-// start of each sub-step, so the motor delivers up to twice its limit and the impulse it keeps is not the one it applied.
+// two calls above. The thresholds of joint events and the motor of a wheel without steering had faults of their own:
+// see "Replaced functions" in box3d_snapshot.c.
 void b3w_joint_reaction(b3JointId id, b3Vec3* force, b3Vec3* torque);
 
 #endif

@@ -82,6 +82,13 @@ foreach(B3W_COLD_FILE ${B3W_COLD_FILES})
     "-mllvm" "-forceattrs-csv-path=${CMAKE_BINARY_DIR}/box3d-cold/${B3W_COLD_FILE}.csv")
 endforeach()
 
+# Two functions of Box3D v0.1.0 are replaced (box3d_snapshot.c, "Replaced functions"): its own copies are renamed in the one
+# source that defines each, so that its callers land in the bridge's. The sources themselves stay unmodified.
+set_property(SOURCE "${BOX3D_ROOT}/src/joint.c" TARGET_DIRECTORY box3d APPEND PROPERTY COMPILE_DEFINITIONS
+  "b3GetJointReaction=b3w_upstream_joint_reaction")
+set_property(SOURCE "${BOX3D_ROOT}/src/wheel_joint.c" TARGET_DIRECTORY box3d APPEND PROPERTY COMPILE_DEFINITIONS
+  "b3WarmStartWheelJoint=b3w_upstream_warm_start_wheel")
+
 add_executable(box3d_web box3d_web.c box3d_snapshot.c)
 target_link_libraries(box3d_web PRIVATE box3d::box3d)
 target_include_directories(box3d_web PRIVATE "${BOX3D_ROOT}/include")
