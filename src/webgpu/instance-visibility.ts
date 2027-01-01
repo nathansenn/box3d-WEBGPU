@@ -263,6 +263,35 @@ export function instanceVisibilityAllocation(capacity: number): {
     totalBytes: PARAMETER_BYTES + INDIRECT_BYTES + metadataBytes + groupBytes * 2 + indexBytes * 3 };
 }
 
+/** Diagnostic only. Decode before unmapping and retain no views into the staging buffer. */
+export function decodeInstanceVisibilityReadback(
+  words: Uint32Array, capacity: number, inputCount: number, encodedFrames: number,
+): InstanceVisibilityReadback {
+  if (words.length !== 16 + capacity * 3 || words[12] !== inputCount || inputCount > capacity ||
+      words[13] !== Math.ceil(inputCount / INSTANCE_VISIBILITY_WORKGROUP_SIZE) || words[14] !== capacity) {
+    throw new Error('Visibility readback does not match the encoded frame dimensions.');
+  }
+  const lists = ['opaque', 'transparent', 'shadow'].map((name, index) => {
+    const count = words[index * 4 + 1];
+    if (count > inputCount || words[index * 4] !== INSTANCE_VISIBILITY_VERTEX_COUNT ||
+        words[index * 4 + 2] !== 0 || words[index * 4 + 3] !== 0) {
+      throw new Error('Visibility readback found invalid or overflowing indirect arguments.');
+    }
+    const begin = 16 + index * capacity;
+    // Each input contributes at most once per pass. The exclusive prefix and
+    // per-group ranks must preserve input order, even for sparse visibility.
+    // Beyond count the previous frame's IDs are allowed to remain.
+    for (let i = 0; i < count; i++) {
+      const id = words[begin + i];
+      if (id >= inputCount || (i > 0 && id <= words[begin + i - 1])) {
+        throw new Error(`Visibility readback found invalid ${name} ID ${id} at index ${i}.`);
+      }
+    }
+    return { count, ids: words.slice(begin, begin + count) };
+  });
+  return { capacity, inputCount, encodedFrames, opaque: lists[0], transparent: lists[1], shadow: lists[2] };
+}
+
 type PipelineSet = readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline];
 type GroupSet = readonly [GPUBindGroup, GPUBindGroup, GPUBindGroup];
 
@@ -422,6 +451,7 @@ export class GpuInstanceVisibility {
   async readback(): Promise<InstanceVisibilityReadback> {
     this.assertUsable();
     if (this.encodedFrames === 0) throw new Error('Encode and submit a visibility frame before readback.');
+    const inputCount = new Uint32Array(this.uniformData)[32];
     const encodedFrames = this.encodedFrames, indexBytes = this.capacity * 4;
     const buffer = this.device.createBuffer({ label: 'Instance visibility diagnostic readback',
       size: 64 + indexBytes * 3, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -435,17 +465,7 @@ export class GpuInstanceVisibility {
       await buffer.mapAsync(GPUMapMode.READ);
       this.assertUsable();
       const words = new Uint32Array(buffer.getMappedRange());
-      const lists = [0, 1, 2].map(index => {
-        const count = words[index * 4 + 1];
-        if (count > this.capacity || count > words[12] || words[index * 4] !== INSTANCE_VISIBILITY_VERTEX_COUNT ||
-            words[index * 4 + 2] !== 0 || words[index * 4 + 3] !== 0) {
-          throw new Error('Visibility readback found invalid or overflowing indirect arguments.');
-        }
-        const begin = 16 + index * this.capacity;
-        return { count, ids: words.slice(begin, begin + count) };
-      });
-      return { capacity: this.capacity, inputCount: words[12], encodedFrames,
-        opaque: lists[0], transparent: lists[1], shadow: lists[2] };
+      return decodeInstanceVisibilityReadback(words, this.capacity, inputCount, encodedFrames);
     } finally {
       if (buffer.mapState === 'mapped') buffer.unmap();
       buffer.destroy(); this.staging.delete(buffer);

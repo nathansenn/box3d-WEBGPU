@@ -1,6 +1,6 @@
 /// <reference path="../src/webgpu-minimal.d.ts" />
 import {
-  classifyInstanceMaterial, instanceVisibilityAllocation, isCubeVisibleConservative,
+  classifyInstanceMaterial, decodeInstanceVisibilityReadback, instanceVisibilityAllocation, isCubeVisibleConservative,
   INSTANCE_VISIBILITY_WORKGROUP_SIZE,
 } from '../src/webgpu/instance-visibility.js';
 import { mat4Identity, mat4LookAt, mat4Multiply, mat4Orthographic, mat4Perspective } from '../src/math.js';
@@ -189,6 +189,41 @@ test('fixed capacity accounts for partial workgroups and all output lists', () =
   for (const capacity of [0, -1, 1.5, NaN, Infinity, 0x100000000, Number.MAX_SAFE_INTEGER]) {
     throws(() => instanceVisibilityAllocation(capacity), 'positive u32');
   }
+});
+
+function diagnosticWords(): Uint32Array {
+  // A partial second workgroup, spare capacity, and deliberately stale tails.
+  const words = new Uint32Array(16 + 3 * 70).fill(0xffffffff);
+  words.set([36, 3, 0, 0, 36, 1, 0, 0, 36, 2, 0, 0, 65, 2, 70, 0]);
+  words.set([0, 63, 64], 16);
+  words.set([1], 16 + 70);
+  words.set([0, 64], 16 + 140);
+  return words;
+}
+
+test('readback accepts sparse stable IDs, overlap across passes and stale tails', () => {
+  const words = diagnosticWords();
+  const frame = decodeInstanceVisibilityReadback(words, 70, 65, 9);
+  words.fill(0); // the mapping has gone away
+  equal(frame.opaque.ids.join(), '0,63,64', 'opaque IDs');
+  equal(frame.transparent.ids.join(), '1', 'transparent IDs');
+  equal(frame.shadow.ids.join(), '0,64', 'shadow IDs');
+  equal(frame.encodedFrames, 9, 'frame snapshot');
+  words.set([36, 0, 0, 0, 36, 0, 0, 0, 36, 0, 0, 0, 0, 0, 70, 0]);
+  equal(decodeInstanceVisibilityReadback(words, 70, 0, 10).shadow.count, 0, 'empty frame');
+});
+
+test('valid draw counts cannot hide corrupt stable scatter output', () => {
+  for (const [at, value, message] of [
+    [17, 0, 'opaque ID'], [18, 62, 'opaque ID'], [86, 65, 'transparent ID'],
+    [157, 0, 'shadow ID'], [1, 66, 'indirect arguments'], [6, 1, 'indirect arguments'],
+    [12, 64, 'dimensions'], [13, 1, 'dimensions'], [14, 71, 'dimensions'],
+  ] as const) {
+    const words = diagnosticWords();
+    words[at] = value;
+    throws(() => decodeInstanceVisibilityReadback(words, 70, 65, 1), message);
+  }
+  throws(() => decodeInstanceVisibilityReadback(diagnosticWords().subarray(1), 70, 65, 1), 'dimensions');
 });
 
 console.log(`instance visibility: ${passed} tests passed; 6000 random affine + 3000 boundary + 480 cancellation cases`);
