@@ -68,7 +68,7 @@ const o2=(a:number,b:number)=>.5*(a+b);
  * order where a and b differ, second order where they are equal (then 1, -2, 1 over h^2). */
 function curvature(a:number,b:number,out:Float64Array,at:number):void {out[at]=2/(a*(a+b));out[at+1]=-2/(a*b);out[at+2]=2/(b*(a+b));}
 /** An exact checkpoint of a PlateBody holds every field: deflections, velocities, loads, supports, cracks, the clock and the assembled stiffness. */
-const PLATE_FIELDS:FieldOptions={label:'PlateBody'};
+const PLATE_FIELDS:FieldOptions={label:'PlateBody',skip:['ipWork1','ipPackStart','ipPackRows','ipPackL','ipPackDiag','ipPackValid']};
 const STENCIL=25,slot=(di:number,dj:number)=>(dj+2)*5+di+2;
 
 /** Kirchhoff plate in the x-y plane with transverse deflection w along z. The bending energy is a sum of
@@ -209,7 +209,7 @@ export class PlateBody {
   /** Everything a later step reads, as a state tree (checkpoint.ts), for exact checkpoints. */
   saveState():StateObject {return captureFields(this,PLATE_FIELDS);}
   /** Put back a state from `saveState()` of a plate with the same grid, material and options. */
-  restoreState(state:StateValue):void {restoreFields(this,state,PLATE_FIELDS);}
+  restoreState(state:StateValue):void {restoreFields(this,state,PLATE_FIELDS);this.ipPackValid=false;}
   node(i:number,j:number):number {return j*this.nx+i;}
   x(n:number):number {return this.origin[0]+this.xs[n%this.nx];}
   y(n:number):number {return this.origin[1]+this.ys[Math.floor(n/this.nx)];}
@@ -513,8 +513,8 @@ export class PlateBody {
    * loads leave those motions at rounding. Left-looking, column by column. */
   private factorInPlane():void {
     if(!this.ipStart)this.inPlaneStructure();
-    const start=this.ipStart!,rows=this.ipRows!,L=this.ipValues!,slots=this.ipCellSlots!,pos=this.ipPosition!,Ke=this.cellStiffness!,kind=this.cellKind!,fixed=this.inPlaneFixed!,M=2*this.nodeCount;L.fill(0);
-    for(let cell=0;cell<this.cx*this.cy;cell++){
+    const start=this.ipStart!,rows=this.ipRows!,L=this.ipValues!,slots=this.ipCellSlots!,pos=this.ipPosition!,Ke=this.cellStiffness!,kind=this.cellKind!,fixed=this.inPlaneFixed!,N=this.nodeCount,M=2*N;L.fill(0);
+    for(let cell=0,nCells=this.cx*this.cy;cell<nCells;cell++){
       if(!this.cellOn[cell])continue;const o=36*cell,e=64*kind[cell];let k=0;
       for(let r=0;r<8;r++)for(let c=0;c<=r;c++)L[slots[o+k++]]+=Ke[e+8*r+c];
     }
@@ -522,21 +522,80 @@ export class PlateBody {
     const unit=this.ipWork??=new Float64Array(M);unit.fill(0);
     for(let d=0;d<M;d++){const j=pos[d],diag=L[start[j]];if(fixed[d]||!(diag>0))unit[j]=1;}
     for(let j=0;j<M;j++){
-      if(unit[j]){for(let p=start[j]+1;p<start[j+1];p++)L[p]=0;L[start[j]]=1;continue;}
-      L[start[j]]*=1+1e-10;for(let p=start[j]+1;p<start[j+1];p++)if(unit[rows[p]])L[p]=0;
+      if(unit[j]){for(let p=start[j]+1,end=start[j+1];p<end;p++)L[p]=0;L[start[j]]=1;continue;}
+      L[start[j]]*=1+1e-10;for(let p=start[j]+1,end=start[j+1];p<end;p++)if(unit[rows[p]])L[p]=0;
     }
-    // Left-looking: column j takes the updates of the columns k < j whose factor has a row j (rowStart / rowEntry), then is scaled.
-    const w=unit,rowStart=this.ipRowStart!,rowEntry=this.ipRowEntry!,rowColumn=this.ipRowColumn!;w.fill(0);
-    for(let j=0;j<M;j++){
-      const a=start[j],b=start[j+1];for(let p=a;p<b;p++)w[rows[p]]=L[p];
-      for(let e=rowStart[j];e<rowStart[j+1];e++){
-        const q=rowEntry[e],end=start[rowColumn[e]+1],ljk=L[q];if(ljk===0)continue;
-        for(let p=q;p<end;p++)w[rows[p]]-=L[p]*ljk;
+    // Left-looking, two columns (one node) at a time: each earlier column k < 2s that reaches node s is read once for both
+    // rows 2s and 2s+1, preserving the exact update order of column-by-column factorization to the bit.
+    const w0=this.ipWork1??=new Float64Array(M),w1=this.ipSolve??=new Float64Array(M);
+    const rowStart=this.ipRowStart!,rowEntry=this.ipRowEntry!,rowColumn=this.ipRowColumn!;
+    w0.fill(0);w1.fill(0);
+    for(let s=0;s<N;s++){
+      const j0=s<<1,j1=j0+1,a0=unit[j0]===0,a1=unit[j1]===0;
+      if(!a0&&!a1)continue;
+      const c0=start[j0],c1=start[j1],end=start[j1+1];
+      if(a0)for(let p=c0;p<c1;p++)w0[rows[p]]=L[p];
+      if(a1)for(let p=c1;p<end;p++)w1[rows[p]]=L[p];
+      for(let e=rowStart[j0],eEnd=rowStart[j1];e<eEnd;e++){
+        const q=rowEntry[e],stop=start[rowColumn[e]+1];
+        const l0=a0?L[q]:0,l1=a1?L[q+1]:0;
+        if(l0===0&&l1===0)continue;
+        if(l0!==0&&l1!==0){
+          w0[j0]-=l0*l0;w0[j1]-=l1*l0;w1[j1]-=l1*l1;
+          for(let p=q+2;p<stop;p+=2){
+            const r=rows[p],v0=L[p],v1=L[p+1];
+            w0[r]-=v0*l0;w1[r]-=v0*l1;w0[r+1]-=v1*l0;w1[r+1]-=v1*l1;
+          }
+        }else if(l0!==0){
+          w0[j0]-=l0*l0;w0[j1]-=L[q+1]*l0;
+          for(let p=q+2;p<stop;p+=2){const r=rows[p];w0[r]-=L[p]*l0;w0[r+1]-=L[p+1]*l0;}
+        }else{
+          w1[j1]-=l1*l1;
+          for(let p=q+2;p<stop;p+=2){const r=rows[p];w1[r]-=L[p]*l1;w1[r+1]-=L[p+1]*l1;}
+        }
       }
-      const d=w[j];if(!(d>0))throw new EngineError('NUMERICAL_FAILURE','The in-plane stiffness of the plate is not positive definite.');
-      const root=Math.sqrt(d);L[a]=root;w[j]=0;
-      for(let p=a+1;p<b;p++){L[p]=w[rows[p]]/root;w[rows[p]]=0;}
+      if(a0){
+        const d0=w0[j0];if(!(d0>0))throw new EngineError('NUMERICAL_FAILURE','The in-plane stiffness of the plate is not positive definite.');
+        const root0=Math.sqrt(d0);L[c0]=root0;w0[j0]=0;
+        for(let p=c0+1;p<c1;p++){const r=rows[p];L[p]=w0[r]/root0;w0[r]=0;}
+      }
+      if(a1){
+        const l10=L[c0+1];
+        if(l10!==0){
+          w1[j1]-=l10*l10;
+          for(let p=c0+2;p<c1;p+=2){const r=rows[p];w1[r]-=L[p]*l10;w1[r+1]-=L[p+1]*l10;}
+        }
+        const d1=w1[j1];if(!(d1>0))throw new EngineError('NUMERICAL_FAILURE','The in-plane stiffness of the plate is not positive definite.');
+        const root1=Math.sqrt(d1);L[c1]=root1;w1[j1]=0;
+        for(let p=c1+1;p<end;p++){const r=rows[p];L[p]=w1[r]/root1;w1[r]=0;}
+      }
     }
+    // Preserve unit/ipWork zeroed as the previous column-by-column loop left it (checkpoint parity).
+    unit.fill(0);
+    this.packInPlane();
+  }
+  /** Packs the node-paired columns of `ipValues` into contiguous 4-entry node blocks, pruning exact-zero blocks left by cracks. */
+  private packInPlane():void {
+    const N=this.nodeCount,start=this.ipStart!,rows=this.ipRows!,L=this.ipValues!;
+    const maxBlocks=Math.max(1,(rows.length-3*N)>>2);
+    const pStart=this.ipPackStart&&this.ipPackStart.length===N+1?this.ipPackStart:(this.ipPackStart=new Int32Array(N+1));
+    const pRows=this.ipPackRows&&this.ipPackRows.length>=maxBlocks?this.ipPackRows:(this.ipPackRows=new Int32Array(maxBlocks));
+    const pL=this.ipPackL&&this.ipPackL.length>=maxBlocks*4?this.ipPackL:(this.ipPackL=new Float64Array(maxBlocks*4));
+    const pDiag=this.ipPackDiag&&this.ipPackDiag.length===3*N?this.ipPackDiag:(this.ipPackDiag=new Float64Array(3*N));
+    let k=0;pStart[0]=0;
+    for(let s=0;s<N;s++){
+      const j=s<<1,a=start[j],c=start[j+1],end=start[j+2],d=3*s;
+      pDiag[d]=L[a];pDiag[d+1]=L[a+1];pDiag[d+2]=L[c];
+      for(let p=a+2,q=c+1;q<end;p+=2,q+=2){
+        const l00=L[p],l01=L[p+1],l10=L[q],l11=L[q+1];
+        if(l00===0&&l01===0&&l10===0&&l11===0)continue;
+        pRows[k]=rows[q];
+        const o=k<<2;pL[o]=l00;pL[o+1]=l01;pL[o+2]=l10;pL[o+3]=l11;
+        k++;
+      }
+      pStart[s+1]=k;
+    }
+    this.ipPackValid=true;
   }
   /** Nested dissection of the node grid: the longer side is cut at its middle grid line, which separates the two halves of a
    * grid of bilinear cells; each half is ordered the same way and the line comes after both. Unknowns u, v of a node are
@@ -586,24 +645,46 @@ export class PlateBody {
     for(let c=0;c<M;c++)for(let e=start[c]+1;e<start[c+1];e++){const r=rows[e];column[fill[r]]=c;entry[fill[r]++]=e;}
   }
   private ipPosition?:Int32Array;private ipStart?:Int32Array;private ipRows?:Int32Array;private ipValues?:Float64Array;private ipCellSlots?:Int32Array;
-  private ipRowStart?:Int32Array;private ipRowColumn?:Int32Array;private ipRowEntry?:Int32Array;private ipWork?:Float64Array;private ipSolve?:Float64Array;
+  private ipRowStart?:Int32Array;private ipRowColumn?:Int32Array;private ipRowEntry?:Int32Array;private ipWork?:Float64Array;private ipWork1?:Float64Array;private ipSolve?:Float64Array;
+  private ipPackStart?:Int32Array;private ipPackRows?:Int32Array;private ipPackL?:Float64Array;private ipPackDiag?:Float64Array;private ipPackValid=false;
   /** x = K^-1 x with the sparse factor: permute, forward and back substitution reading the columns in order, permute back.
    * The two columns of a node hold the same rows below the node (pairs u, v of the nodes below), so they are swept together;
    * every entry of y takes its products in the same order as column by column. */
   private solveFactor(x:Float64Array):void {
-    const M=2*this.nodeCount,start=this.ipStart!,rows=this.ipRows!,L=this.ipValues!,pos=this.ipPosition!,y=this.ipSolve??=new Float64Array(M);
-    for(let d=0;d<M;d++)y[pos[d]]=x[d];
-    for(let j=0;j<M;j+=2){
-      const a=start[j],c=start[j+1],end=start[j+2],v0=y[j]/L[a];y[j]=v0;
-      const v1=(y[j+1]-L[a+1]*v0)/L[c];y[j+1]=v1;
-      for(let p=a+2,q=c+1;q<end;p+=2,q+=2){const r=rows[q];y[r]=y[r]-L[p]*v0-L[q]*v1;y[r+1]=y[r+1]-L[p+1]*v0-L[q+1]*v1;}
+    if(!this.ipPackValid)this.packInPlane();
+    const N=this.nodeCount,M=2*N,pos=this.ipPosition!,y=this.ipSolve??=new Float64Array(M);
+    const pStart=this.ipPackStart!,pRows=this.ipPackRows!,pL=this.ipPackL!,diag=this.ipPackDiag!;
+    for(let d=0;d<M;d++){const v=x[d];y[pos[d]]=v===0?0:v;}
+    for(let s=0;s<N;s++){
+      const j=s<<1,d=3*s,v0=y[j]/diag[d],v1=(y[j+1]-diag[d+1]*v0)/diag[d+2];
+      y[j]=v0;y[j+1]=v1;
+      const k0=pStart[s],k1=pStart[s+1];
+      if(k0===k1||(v0===0&&v1===0))continue;
+      if(v0!==0&&v1!==0){
+        for(let k=k0,o=k0<<2;k<k1;k++,o+=4){
+          const r=pRows[k];
+          y[r]=y[r]-pL[o]*v0-pL[o+2]*v1;
+          y[r+1]=y[r+1]-pL[o+1]*v0-pL[o+3]*v1;
+        }
+      }else if(v0!==0){
+        for(let k=k0,o=k0<<2;k<k1;k++,o+=4){const r=pRows[k];y[r]-=pL[o]*v0;y[r+1]-=pL[o+1]*v0;}
+      }else{
+        for(let k=k0,o=k0<<2;k<k1;k++,o+=4){const r=pRows[k];y[r]-=pL[o+2]*v1;y[r+1]-=pL[o+3]*v1;}
+      }
     }
-    for(let j=M-2;j>=0;j-=2){
-      const a=start[j],c=start[j+1],end=start[j+2];
-      let s1=y[j+1];for(let q=c+1;q<end;q+=2){const r=rows[q];s1=s1-L[q]*y[r]-L[q+1]*y[r+1];}
-      const v1=s1/L[c];y[j+1]=v1;
-      let s0=y[j]-L[a+1]*v1;for(let p=a+2,q=c+1;q<end;p+=2,q+=2){const r=rows[q];s0=s0-L[p]*y[r]-L[p+1]*y[r+1];}
-      y[j]=s0/L[a];
+    for(let s=N-1;s>=0;s--){
+      const j=s<<1,d=3*s,k0=pStart[s],k1=pStart[s+1];
+      if(k0===k1){
+        const v1=y[j+1]/diag[d+2];y[j+1]=v1;
+        y[j]=(y[j]-diag[d+1]*v1)/diag[d];
+        continue;
+      }
+      let s1=y[j+1];
+      for(let k=k0,o=k0<<2;k<k1;k++,o+=4){const r=pRows[k];s1=s1-pL[o+2]*y[r]-pL[o+3]*y[r+1];}
+      const v1=s1/diag[d+2];y[j+1]=v1;
+      let s0=y[j]-diag[d+1]*v1;
+      for(let k=k0,o=k0<<2;k<k1;k++,o+=4){const r=pRows[k];s0=s0-pL[o]*y[r]-pL[o+1]*y[r+1];}
+      y[j]=s0/diag[d];
     }
     for(let d=0;d<M;d++)x[d]=y[pos[d]];
   }

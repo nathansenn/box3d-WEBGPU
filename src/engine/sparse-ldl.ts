@@ -25,9 +25,37 @@
 /** Fractions of the diagonal added to an indefinite matrix, in turn. */
 const SHIFTS=[0,1e-6,1e-4,1e-2,1] as const;
 
+function popcount32(x:number):number {
+  x=x-((x>>>1)&0x55555555);
+  x=(x&0x33333333)+((x>>>2)&0x33333333);
+  return Math.imul((x+(x>>>4))&0x0f0f0f0f,0x01010101)>>>24;
+}
 /** Explicit elimination in a given order: each node's neighbours at its elimination (its column's higher nodes). */
 function eliminate(graph:readonly number[][],order:ArrayLike<number>):number[][] {
-  const sets=graph.map(list=>new Set(list)),upper:number[][]=new Array(graph.length);
+  const n=graph.length,upper:number[][]=new Array(n);
+  if(n<=8192){
+    const words=(n+31)>>>5,bits=new Uint32Array(n*words);
+    for(let a=0;a<n;a++){
+      const row=a*words,list=graph[a];
+      for(let i=0;i<list.length;i++){const b=list[i];bits[row+(b>>>5)]|=1<<(b&31);}
+    }
+    for(let k=0;k<n;k++){
+      const a=order[k],aOff=a*words,aWord=a>>>5,aMask=~(1<<(a&31)),neighbours:number[]=[];
+      for(let w=0;w<words;w++){
+        let word=bits[aOff+w];
+        while(word!==0){const lsb=word&-word;neighbours.push((w<<5)+(31-Math.clz32(lsb)));word^=lsb;}
+      }
+      upper[a]=neighbours;
+      for(let i=0;i<neighbours.length;i++){
+        const b=neighbours[i],bOff=b*words;
+        for(let w=0;w<words;w++)bits[bOff+w]|=bits[aOff+w];
+        bits[bOff+aWord]&=aMask;
+        bits[bOff+(b>>>5)]&=~(1<<(b&31));
+      }
+    }
+    return upper;
+  }
+  const sets=graph.map(list=>new Set(list));
   for(let k=0;k<order.length;k++){
     const a=order[k],neighbours=Array.from(sets[a]);upper[a]=neighbours;
     for(const b of neighbours){const set=sets[b];set.delete(a);for(const c of neighbours)if(c!==b)set.add(c);}
@@ -77,26 +105,60 @@ export class SparseLDL {
   constructor(nodes:number,adjacency:(node:number,visit:(other:number)=>void)=>void){
     this.nodes=nodes;this.size=3*nodes;
     // Explicit elimination on the node graph: neighbour sets, minimum degree first.
-    const sets:Set<number>[]=Array.from({length:nodes},()=>new Set<number>());
-    for(let a=0;a<nodes;a++)adjacency(a,b=>{if(b!==a&&b>=0&&b<nodes){sets[a].add(b);sets[b].add(a);}});
-    const graph:number[][]=sets.map(set=>Array.from(set).sort((p,q)=>p-q));
+    const graph:number[][]=new Array(nodes);
     let position=this.position=new Int32Array(nodes).fill(-1),order=this.order=new Int32Array(nodes);
     let upper:number[][]=new Array(nodes);
-    // Buckets of nodes by degree, scanned from the lowest; the lowest node index wins a tie.
-    const degree=new Int32Array(nodes);let maxDegree=0;
-    for(let a=0;a<nodes;a++){degree[a]=sets[a].size;if(degree[a]>maxDegree)maxDegree=degree[a];}
-    const done=new Uint8Array(nodes);
-    for(let step=0;step<nodes;step++){
-      let best=-1,bestDegree=Infinity;
-      for(let a=0;a<nodes;a++)if(!done[a]&&degree[a]<bestDegree){best=a;bestDegree=degree[a];if(bestDegree===0)break;}
-      const a=best;done[a]=1;position[a]=step;order[step]=a;
-      const neighbours=Array.from(sets[a]);upper[a]=neighbours;
-      for(const b of neighbours){
-        const s=sets[b];s.delete(a);
-        for(const c of neighbours)if(c!==b)s.add(c);
-        degree[b]=s.size;
+    const degree=new Int32Array(nodes),done=new Uint8Array(nodes);
+    if(nodes<=8192){
+      const words=(nodes+31)>>>5,bits=new Uint32Array(nodes*words);
+      for(let a=0;a<nodes;a++){
+        const aOff=a*words,aWord=a>>>5,aBit=1<<(a&31);
+        adjacency(a,b=>{if(b!==a&&b>=0&&b<nodes){bits[aOff+(b>>>5)]|=1<<(b&31);bits[b*words+aWord]|=aBit;}});
       }
-      sets[a].clear();
+      for(let a=0;a<nodes;a++){
+        const aOff=a*words,list:number[]=[];
+        for(let w=0;w<words;w++){
+          let word=bits[aOff+w];
+          while(word!==0){const lsb=word&-word;list.push((w<<5)+(31-Math.clz32(lsb)));word^=lsb;}
+        }
+        graph[a]=list;degree[a]=list.length;
+      }
+      for(let step=0;step<nodes;step++){
+        let best=-1,bestDegree=Infinity;
+        for(let a=0;a<nodes;a++)if(!done[a]&&degree[a]<bestDegree){best=a;bestDegree=degree[a];if(bestDegree===0)break;}
+        const a=best;done[a]=1;position[a]=step;order[step]=a;
+        const aOff=a*words,aWord=a>>>5,aMask=~(1<<(a&31)),neighbours:number[]=[];
+        for(let w=0;w<words;w++){
+          let word=bits[aOff+w];
+          while(word!==0){const lsb=word&-word;neighbours.push((w<<5)+(31-Math.clz32(lsb)));word^=lsb;}
+        }
+        upper[a]=neighbours;
+        for(let i=0;i<neighbours.length;i++){
+          const b=neighbours[i],bOff=b*words;
+          for(let w=0;w<words;w++)bits[bOff+w]|=bits[aOff+w];
+          bits[bOff+aWord]&=aMask;
+          bits[bOff+(b>>>5)]&=~(1<<(b&31));
+          let deg=0;
+          for(let w=0;w<words;w++){const word=bits[bOff+w];if(word!==0)deg+=popcount32(word);}
+          degree[b]=deg;
+        }
+      }
+    }else{
+      const sets:Set<number>[]=Array.from({length:nodes},()=>new Set<number>());
+      for(let a=0;a<nodes;a++)adjacency(a,b=>{if(b!==a&&b>=0&&b<nodes){sets[a].add(b);sets[b].add(a);}});
+      for(let a=0;a<nodes;a++){graph[a]=Array.from(sets[a]).sort((p,q)=>p-q);degree[a]=sets[a].size;}
+      for(let step=0;step<nodes;step++){
+        let best=-1,bestDegree=Infinity;
+        for(let a=0;a<nodes;a++)if(!done[a]&&degree[a]<bestDegree){best=a;bestDegree=degree[a];if(bestDegree===0)break;}
+        const a=best;done[a]=1;position[a]=step;order[step]=a;
+        const neighbours=Array.from(sets[a]);upper[a]=neighbours;
+        for(const b of neighbours){
+          const s=sets[b];s.delete(a);
+          for(const c of neighbours)if(c!==b)s.add(c);
+          degree[b]=s.size;
+        }
+        sets[a].clear();
+      }
     }
     // Reverse Cuthill-McKee as well: on a long strip (the press section) it fills less than minimum degree. The order with
     // the smaller factor is kept (minimum degree on a tie).
@@ -150,39 +212,55 @@ export class SparseLDL {
     while(lo<=hi){const mid=(lo+hi)>>1,v=this.position[this.upperNodes[mid]];if(v===target)return this.columnStart[3*this.position[a]]+2+3*(mid-lo0);if(v<target)lo=mid+1;else hi=mid-1;}
     return -1;
   }
+  /** Precomputes the lookup slot for an off-diagonal node pair `(a, b)` so repeated assemblies skip binary search.
+   * Returns `(base << 1) | transposed` (with `transposed = 1` when `position[a] > position[b]`), or `-1` if absent. */
+  locatePair(a:number,b:number):number {
+    if(a===b)return -1;
+    const pa=this.position[a],pb=this.position[b];
+    if(pa>pb){const base=this.find(b,a);return base<0?-1:base*2+1;}
+    const base=this.find(a,b);return base<0?-1:base*2;
+  }
+  /** Adds a 3 x 3 block at a precomputed `slot` from `locatePair(a, b)` without searching. */
+  addBlockAt(a:number,b:number,slot:number,M:ArrayLike<number>,offset=0):void {
+    const fixed=this.fixed,values=this.values,cs=this.columnStart;
+    if(a===b){
+      const s=3*this.position[a],D=this.D;
+      if(!fixed[s]){D[s]+=M[offset];const o=cs[s];if(!fixed[s+1])values[o]+=M[offset+1];if(!fixed[s+2])values[o+1]+=M[offset+2];}
+      if(!fixed[s+1]){D[s+1]+=M[offset+4];if(!fixed[s+2])values[cs[s+1]]+=M[offset+5];}
+      if(!fixed[s+2])D[s+2]+=M[offset+8];
+      return;
+    }
+    const transposed=(slot&1)!==0,base=(slot-(slot&1))/2;
+    const lowCol=transposed?b:a,high=transposed?a:b;
+    const s=3*this.position[lowCol],t=3*this.position[high],cs0=cs[s];
+    const ft0=!fixed[t],ft1=!fixed[t+1],ft2=!fixed[t+2];
+    if(!transposed){
+      if(!fixed[s]){const o=base;if(ft0)values[o]+=M[offset];if(ft1)values[o+1]+=M[offset+1];if(ft2)values[o+2]+=M[offset+2];}
+      if(!fixed[s+1]){const o=base+(cs[s+1]-cs0)-1;if(ft0)values[o]+=M[offset+3];if(ft1)values[o+1]+=M[offset+4];if(ft2)values[o+2]+=M[offset+5];}
+      if(!fixed[s+2]){const o=base+(cs[s+2]-cs0)-2;if(ft0)values[o]+=M[offset+6];if(ft1)values[o+1]+=M[offset+7];if(ft2)values[o+2]+=M[offset+8];}
+    }else{
+      if(!fixed[s]){const o=base;if(ft0)values[o]+=M[offset];if(ft1)values[o+1]+=M[offset+3];if(ft2)values[o+2]+=M[offset+6];}
+      if(!fixed[s+1]){const o=base+(cs[s+1]-cs0)-1;if(ft0)values[o]+=M[offset+1];if(ft1)values[o+1]+=M[offset+4];if(ft2)values[o+2]+=M[offset+7];}
+      if(!fixed[s+2]){const o=base+(cs[s+2]-cs0)-2;if(ft0)values[o]+=M[offset+2];if(ft1)values[o+1]+=M[offset+5];if(ft2)values[o+2]+=M[offset+8];}
+    }
+  }
   /** Adds the 3 x 3 block M[3p + q] = d^2 E / (d u_{a,p} d u_{b,q}) for a node pair. Give each unordered pair of different
    * nodes once (either order) and each node's own block once. */
   addBlock(a:number,b:number,M:ArrayLike<number>,offset=0):void {
-    const fixed=this.fixed,values=this.values;
-    if(a===b){
-      const s=3*this.position[a];
-      for(let p=0;p<3;p++){
-        if(fixed[s+p])continue;
-        this.D[s+p]+=M[offset+4*p];
-        const o=this.columnStart[s+p];
-        for(let q=p+1;q<3;q++)if(!fixed[s+q])values[o+q-p-1]+=M[offset+3*p+q];
-      }
-      return;
-    }
-    let lowCol=a,high=b,transposed=false;
-    if(this.position[a]>this.position[b]){lowCol=b;high=a;transposed=true;}
-    const base=this.find(lowCol,high);if(base<0)throw new Error('SparseLDL: the pair is not in the structure.');
-    const s=3*this.position[lowCol],t=3*this.position[high];
-    for(let p=0;p<3;p++){
-      if(fixed[s+p])continue;
-      const o=base+(this.columnStart[s+p]-this.columnStart[s])-p;
-      for(let q=0;q<3;q++){if(fixed[t+q])continue;values[o+q]+=transposed?M[offset+3*q+p]:M[offset+3*p+q];}
-    }
+    if(a===b){this.addBlockAt(a,a,-1,M,offset);return;}
+    const slot=this.locatePair(a,b);if(slot<0)throw new Error('SparseLDL: the pair is not in the structure.');
+    this.addBlockAt(a,b,slot,M,offset);
   }
   /** Adds `value` to the diagonal of every unknown of `node` (a lumped mass term). */
   addDiagonal(node:number,value:number):void {const s=3*this.position[node];for(let p=0;p<3;p++)if(!this.fixed[s+p])this.D[s+p]+=value;}
   /** Adds a full 3 x 3 node block of the original numbering to node a's own block (both triangles given). */
-  addNodeBlock(node:number,M:ArrayLike<number>,offset=0):void {this.addBlock(node,node,M,offset);}
+  addNodeBlock(node:number,M:ArrayLike<number>,offset=0):void {this.addBlockAt(node,node,-1,M,offset);}
   /** Factors the assembled matrix. When it is not positive definite (an indefinite tangent: softening, a strongly distorted
    * finite-strain element), its diagonal is raised by a growing fraction `shift` of itself (1e-6, 1e-4, 1e-2, 1) until no pivot needs
    * resetting, as a Levenberg-Marquardt step does; the last attempt keeps whatever pivots it has to reset. The assembled matrix is
    * kept, so the shifted attempts need no new assembly. */
   factor():void {
+    this.packedValid=false;
     if(this.saved.length!==this.values.length){this.saved=new Float64Array(this.values.length);this.savedD=new Float64Array(this.size);}
     this.saved.set(this.values);this.savedD.set(this.D);
     this.findIsolated();
@@ -191,6 +269,7 @@ export class SparseLDL {
       this.shift=SHIFTS[k];this.factorOnce();
       if(this.modified===0)break;
     }
+    if(this.planar<0){this.packNodeBlocks();this.packedValid=true;}
   }
   /** Free unknowns of the last factorization whose row and column of the assembled matrix are zero (`isolatedUnknowns`). */
   isolatedUnknowns=0;
@@ -200,19 +279,35 @@ export class SparseLDL {
    * count it as a reset pivot. (Resetting it, as an indefinite pivot is reset, sent every factorization with such an unknown
    * through all the shifts to a doubled diagonal.) */
   private findIsolated():void {
-    const n=this.size,values=this.values,cs=this.columnStart,rs=this.rowStart,re=this.rowEntry,fixed=this.fixed,iso=this.isolated;let count=0;
+    const n=this.size,values=this.values,cs=this.columnStart,rows=this.rows,fixed=this.fixed,iso=this.isolated;
+    iso.fill(1);
     for(let j=0;j<n;j++){
-      iso[j]=0;if(fixed[j])continue;
-      let empty=true;
-      for(let e=cs[j];e<cs[j+1]&&empty;e++)if(values[e]!==0)empty=false;
-      for(let r=rs[j];r<rs[j+1]&&empty;r++)if(values[re[r]]!==0)empty=false;
-      if(empty){iso[j]=1;count++;}
+      for(let e=cs[j],end=cs[j+1];e<end;e++){
+        if(values[e]!==0){iso[j]=0;iso[rows[e]]=0;}
+      }
     }
+    let count=0;
+    for(let j=0;j<n;j++){if(fixed[j])iso[j]=0;else if(iso[j])count++;}
     this.isolatedUnknowns=count;
   }
   /** Fraction of its own diagonal the last factorization added (0 for a positive definite matrix). */
   shift=0;
   private saved=new Float64Array(0);private savedD=new Float64Array(0);
+  private packed9=new Float64Array(0);
+  private packNodeBlocks():void {
+    const N=this.nodes,cs=this.columnStart,L=this.values,order=this.order,us=this.upperStart,total=this.upperNodes.length*9;
+    if(this.packed9.length!==total)this.packed9=new Float64Array(total);
+    const P=this.packed9;
+    for(let s=0;s<N;s++){
+      const j=3*s,a=order[s],k0=us[a],k1=us[a+1];
+      let e0=cs[j]+2,e1=cs[j+1]+1,e2=cs[j+2],p=9*k0;
+      for(let k=k0;k<k1;k++,e0+=3,e1+=3,e2+=3,p+=9){
+        P[p]=L[e0];P[p+1]=L[e0+1];P[p+2]=L[e0+2];
+        P[p+3]=L[e1];P[p+4]=L[e1+1];P[p+5]=L[e1+2];
+        P[p+6]=L[e2];P[p+7]=L[e2+1];P[p+8]=L[e2+2];
+      }
+    }
+  }
   /** One left-looking factorization of the assembled matrix in place, a node's three columns at a time: each earlier column
    * that reaches the node is read once for all three (x0, x1, x2 gather them). Every entry and pivot receives its updates in
    * the same order as a column-by-column factorization gives them (earlier columns first, in order), so the factor is the
@@ -236,20 +331,26 @@ export class SparseLDL {
       if(a0)for(let e=c0;e<c1;e++)x0[rows[e]]=values[e];
       if(a1)for(let e=c1;e<c2;e++)x1[rows[e]]=values[e];
       if(a2)for(let e=c2;e<end;e++)x2[rows[e]]=values[e];
-      // Earlier columns: rows j0, j1, j2 of a column are consecutive, and the rows after them are the node's higher rows.
-      for(let r=rs[j0];r<rs[j1];r++){
+      // Earlier columns: rows j0, j1, j2 of a column are consecutive, and the rows after them are the node's higher rows in triplets.
+      for(let r=rs[j0],rEnd=rs[j1];r<rEnd;r++){
         const k=rc[r],entry=re[r],stop=cs[k+1],Dk=D[k];
         const l0=a0?values[entry]:0,l1=a1?values[entry+1]:0,l2=a2?values[entry+2]:0;
+        if(l0===0&&l1===0&&l2===0)continue;
         let f0=0,f1=0,f2=0;
         if(l0!==0){f0=l0*Dk;d0-=l0*f0;x0[j1]-=values[entry+1]*f0;x0[j2]-=values[entry+2]*f0;}
         if(l1!==0){f1=l1*Dk;d1-=l1*f1;x1[j2]-=values[entry+2]*f1;}
         if(l2!==0){f2=l2*Dk;d2-=l2*f2;}
         if(l0!==0&&l1!==0&&l2!==0){
-          for(let e=entry+3;e<stop;e++){const i=rows[e],v=values[e];x0[i]-=v*f0;x1[i]-=v*f1;x2[i]-=v*f2;}
+          for(let e=entry+3;e<stop;e+=3){
+            const t=rows[e],v0=values[e],v1=values[e+1],v2=values[e+2];
+            x0[t]-=v0*f0;x1[t]-=v0*f1;x2[t]-=v0*f2;
+            x0[t+1]-=v1*f0;x1[t+1]-=v1*f1;x2[t+1]-=v1*f2;
+            x0[t+2]-=v2*f0;x1[t+2]-=v2*f1;x2[t+2]-=v2*f2;
+          }
         }else{
-          if(l0!==0)for(let e=entry+3;e<stop;e++)x0[rows[e]]-=values[e]*f0;
-          if(l1!==0)for(let e=entry+3;e<stop;e++)x1[rows[e]]-=values[e]*f1;
-          if(l2!==0)for(let e=entry+3;e<stop;e++)x2[rows[e]]-=values[e]*f2;
+          if(l0!==0)for(let e=entry+3;e<stop;e+=3){const t=rows[e];x0[t]-=values[e]*f0;x0[t+1]-=values[e+1]*f0;x0[t+2]-=values[e+2]*f0;}
+          if(l1!==0)for(let e=entry+3;e<stop;e+=3){const t=rows[e];x1[t]-=values[e]*f1;x1[t+1]-=values[e+1]*f1;x1[t+2]-=values[e+2]*f1;}
+          if(l2!==0)for(let e=entry+3;e<stop;e+=3){const t=rows[e];x2[t]-=values[e]*f2;x2[t+1]-=values[e+1]*f2;x2[t+2]-=values[e+2]*f2;}
         }
       }
       // Column j0, then its updates of j1 and j2; column j1, then its update of j2; column j2.
@@ -257,14 +358,22 @@ export class SparseLDL {
       else{d0=pivot(j0,d0,diag0);D[j0]=d0;const inv=1/d0;for(let e=c0;e<c1;e++){const i=rows[e];values[e]=x0[i]*inv;x0[i]=0;}}
       {
         const l1=a1?values[c0]:0,l2=a2?values[c0+1]:0,Dk=D[j0];
-        if(l1!==0){const f=l1*Dk;d1-=l1*f;x1[j2]-=values[c0+1]*f;for(let e=c0+2;e<c1;e++)x1[rows[e]]-=values[e]*f;}
-        if(l2!==0){const f=l2*Dk;d2-=l2*f;for(let e=c0+2;e<c1;e++)x2[rows[e]]-=values[e]*f;}
+        if(l1!==0&&l2!==0){
+          const f1=l1*Dk,f2=l2*Dk;d1-=l1*f1;x1[j2]-=values[c0+1]*f1;d2-=l2*f2;
+          for(let e=c0+2;e<c1;e+=3){
+            const t=rows[e],v0=values[e],v1=values[e+1],v2=values[e+2];
+            x1[t]-=v0*f1;x2[t]-=v0*f2;x1[t+1]-=v1*f1;x2[t+1]-=v1*f2;x1[t+2]-=v2*f1;x2[t+2]-=v2*f2;
+          }
+        }else{
+          if(l1!==0){const f=l1*Dk;d1-=l1*f;x1[j2]-=values[c0+1]*f;for(let e=c0+2;e<c1;e+=3){const t=rows[e];x1[t]-=values[e]*f;x1[t+1]-=values[e+1]*f;x1[t+2]-=values[e+2]*f;}}
+          if(l2!==0){const f=l2*Dk;d2-=l2*f;for(let e=c0+2;e<c1;e+=3){const t=rows[e];x2[t]-=values[e]*f;x2[t+1]-=values[e+1]*f;x2[t+2]-=values[e+2]*f;}}
+        }
       }
       if(!a1){D[j1]=1;for(let e=c1;e<c2;e++)values[e]=0;}
       else{d1=pivot(j1,d1,diag1);D[j1]=d1;const inv=1/d1;for(let e=c1;e<c2;e++){const i=rows[e];values[e]=x1[i]*inv;x1[i]=0;}}
       {
         const l2=a2?values[c1]:0;
-        if(l2!==0){const f=l2*D[j1];d2-=l2*f;for(let e=c1+1;e<c2;e++)x2[rows[e]]-=values[e]*f;}
+        if(l2!==0){const f=l2*D[j1];d2-=l2*f;for(let e=c1+1;e<c2;e+=3){const t=rows[e];x2[t]-=values[e]*f;x2[t+1]-=values[e+1]*f;x2[t+2]-=values[e+2]*f;}}
       }
       if(!a2){D[j2]=1;for(let e=c2;e<end;e++)values[e]=0;}
       else{d2=pivot(j2,d2,diag2);D[j2]=d2;const inv=1/d2;for(let e=c2;e<end;e++){const i=rows[e];values[e]=x2[i]*inv;x2[i]=0;}}
@@ -347,12 +456,10 @@ export class SparseLDL {
     for(let j=0;j<this.size;j++)y[j]/=D[j];
     for(let s=N-1;s>=0;s--){
       const j=3*s,ja=j+a,jb=j+b,o=order[s],k0=us[o],k1=us[o+1],db=b-a;
-      let e=cs[jb]+(2-b)+a,v=y[jb];
-      for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t+a];v-=L[e+db]*y[t+b];}
-      y[jb]=fixed[jb]?0:v;
-      e=cs[ja];v=y[ja];v-=L[e+abOff]*y[jb];e+=(2-a)+a;
-      for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t+a];v-=L[e+db]*y[t+b];}
-      y[ja]=fixed[ja]?0:v;
+      if(fixed[jb])y[jb]=0;
+      else{let e=cs[jb]+(2-b)+a,v=y[jb];for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t+a];v-=L[e+db]*y[t+b];}y[jb]=v;}
+      if(fixed[ja])y[ja]=0;
+      else{let e=cs[ja],v=y[ja];v-=L[e+abOff]*y[jb];e+=(2-a)+a;for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t+a];v-=L[e+db]*y[t+b];}y[ja]=v;}
       y[j+c]=0;
     }
     for(let s=0;s<N;s++){const o=3*order[s];z[o]=y[3*s];z[o+1]=y[3*s+1];z[o+2]=y[3*s+2];}
@@ -362,7 +469,8 @@ export class SparseLDL {
    * updates in the same order as a column-by-column substitution would give them, so the result is the same to the bit. */
   solve(r:ArrayLike<number>,z:Float64Array):void {
     if(this.planar>=0){this.solvePlanar(r,z,this.planar);return;}
-    const N=this.nodes,y=this.scratch,L=this.values,cs=this.columnStart,D=this.D,order=this.order,fixed=this.fixed,us=this.upperStart,up=this.upperRows;
+    const N=this.nodes,y=this.scratch,L=this.values,P=this.packed9,cs=this.columnStart,D=this.D,order=this.order,fixed=this.fixed,us=this.upperStart,up=this.upperRows;
+    const hasPacked=P.length===this.upperNodes.length*9&&this.packedValid;
     for(let s=0;s<N;s++){const a=3*order[s];y[3*s]=r[a];y[3*s+1]=r[a+1];y[3*s+2]=r[a+2];}
     // Forward: L y = r, the three columns of a node at once.
     for(let s=0;s<N;s++){
@@ -376,11 +484,20 @@ export class SparseLDL {
       if(fixed[j+2])y[j+2]=0;const v2=y[j+2];let e2=cs[j+2];
       if(k0===k1)continue;
       if(v0!==0&&v1!==0&&v2!==0){
-        for(let k=k0;k<k1;k++,e0+=3,e1+=3,e2+=3){
-          const t=up[k];
-          y[t]=y[t]-L[e0]*v0-L[e1]*v1-L[e2]*v2;
-          y[t+1]=y[t+1]-L[e0+1]*v0-L[e1+1]*v1-L[e2+1]*v2;
-          y[t+2]=y[t+2]-L[e0+2]*v0-L[e1+2]*v1-L[e2+2]*v2;
+        if(hasPacked){
+          for(let k=k0,p=9*k0;k<k1;k++,p+=9){
+            const t=up[k];
+            y[t]=y[t]-P[p]*v0-P[p+3]*v1-P[p+6]*v2;
+            y[t+1]=y[t+1]-P[p+1]*v0-P[p+4]*v1-P[p+7]*v2;
+            y[t+2]=y[t+2]-P[p+2]*v0-P[p+5]*v1-P[p+8]*v2;
+          }
+        }else{
+          for(let k=k0;k<k1;k++,e0+=3,e1+=3,e2+=3){
+            const t=up[k];
+            y[t]=y[t]-L[e0]*v0-L[e1]*v1-L[e2]*v2;
+            y[t+1]=y[t+1]-L[e0+1]*v0-L[e1+1]*v1-L[e2+1]*v2;
+            y[t+2]=y[t+2]-L[e0+2]*v0-L[e1+2]*v1-L[e2+2]*v2;
+          }
         }
       }else{
         // A zero value adds nothing (and is skipped, as a column-by-column substitution skips it).
@@ -393,16 +510,14 @@ export class SparseLDL {
     // Backward: L^T z = y, column by column (each sum in the order of its column's rows).
     for(let s=N-1;s>=0;s--){
       const j=3*s,a=order[s],k0=us[a],k1=us[a+1];
-      let e=cs[j+2],v=y[j+2];
-      for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t];v-=L[e+1]*y[t+1];v-=L[e+2]*y[t+2];}
-      y[j+2]=fixed[j+2]?0:v;
-      e=cs[j+1];v=y[j+1];v-=L[e]*y[j+2];e++;
-      for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t];v-=L[e+1]*y[t+1];v-=L[e+2]*y[t+2];}
-      y[j+1]=fixed[j+1]?0:v;
-      e=cs[j];v=y[j];v-=L[e]*y[j+1];v-=L[e+1]*y[j+2];e+=2;
-      for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t];v-=L[e+1]*y[t+1];v-=L[e+2]*y[t+2];}
-      y[j]=fixed[j]?0:v;
+      if(fixed[j+2])y[j+2]=0;
+      else{let e=cs[j+2],v=y[j+2];for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t];v-=L[e+1]*y[t+1];v-=L[e+2]*y[t+2];}y[j+2]=v;}
+      if(fixed[j+1])y[j+1]=0;
+      else{let e=cs[j+1],v=y[j+1];v-=L[e]*y[j+2];e++;for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t];v-=L[e+1]*y[t+1];v-=L[e+2]*y[t+2];}y[j+1]=v;}
+      if(fixed[j])y[j]=0;
+      else{let e=cs[j],v=y[j];v-=L[e]*y[j+1];v-=L[e+1]*y[j+2];e+=2;for(let k=k0;k<k1;k++,e+=3){const t=up[k];v-=L[e]*y[t];v-=L[e+1]*y[t+1];v-=L[e+2]*y[t+2];}y[j]=v;}
     }
     for(let s=0;s<N;s++){const a=3*order[s];z[a]=y[3*s];z[a+1]=y[3*s+1];z[a+2]=y[3*s+2];}
   }
+  private packedValid=false;
 }

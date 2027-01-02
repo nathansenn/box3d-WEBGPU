@@ -11,7 +11,7 @@ test('Studio remains the default and Lab has its own complete shell',()=>{
 });
 test('production native artifact packaging and isolation are explicit',()=>{
   const docker=read('deploy/railway/Dockerfile'),caddy=read('deploy/railway/Caddyfile');
-  for(const name of ['box3d','textures','lab.html','soft-kernels-simd.wasm','soft-kernels-scalar.wasm'])assert.ok(docker.includes(name),name);
+  for(const name of ['box3d','textures','lab.html','gpu-probe.html','flow-demo.html','validation','benchmarks','docs','soft-kernels-simd.wasm','soft-kernels-scalar.wasm'])assert.ok(docker.includes(name),name);
   assert.match(caddy,/Cross-Origin-Opener-Policy same-origin/);assert.match(caddy,/Cross-Origin-Embedder-Policy require-corp/);
 });
 test('CI gates pull requests, runs Studio suites on main, and Pages deploys only after CI',()=>{
