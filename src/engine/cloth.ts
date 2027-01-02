@@ -241,7 +241,7 @@ function invertSym(a:number,b:number,c:number,d:number,e:number,f:number,out:Flo
 /** A cloth. Step it alone with `step()`, or hand it to a `ClothCoupling` to exchange forces with a rigid world. */
 /** What an exact checkpoint of a Cloth holds: every field (state, contact and self-contact records, solver vectors and
  * statistics); the bodies it touches keep their identity. */
-const CLOTH_FIELDS:FieldOptions={label:'Cloth',nested:{bodies:eachElement({label:'Cloth body'})}};
+const CLOTH_FIELDS:FieldOptions={label:'Cloth',skip:['activeContactSlots','activeContactCount','pinnedList','pinnedDirty'],nested:{bodies:eachElement({label:'Cloth body'})}};
 /** What an exact checkpoint of a ClothCoupling holds: the cloth and the coupled bodies' records. */
 const CLOTH_COUPLING_FIELDS:FieldOptions={label:'ClothCoupling',skip:['world','byBody'],nested:{cloth:holder,list:eachElement({label:'ClothCoupling body'})}};
 
@@ -249,7 +249,7 @@ export class Cloth {
   /** Everything a later step reads, as a state tree (checkpoint.ts), for exact checkpoints. */
   saveState():StateObject {return captureFields(this,CLOTH_FIELDS);}
   /** Put back a state from `saveState()` of a cloth built from the same mesh, material and settings, touching the same bodies. */
-  restoreState(state:StateValue):void {restoreFields(this,state,CLOTH_FIELDS);}
+  restoreState(state:StateValue):void {restoreFields(this,state,CLOTH_FIELDS);this.pinnedDirty=true;this.activeContactCount=-1;}
 
   readonly solver=CLOTH_SOLVER_ID;
   readonly nodeCount:number;readonly triangleCount:number;readonly edgeCount:number;readonly hingeCount:number;
@@ -978,28 +978,45 @@ export class Cloth {
   }
   private membraneProduct(p:Float64Array,out:Float64Array):void {
     if(this.membraneModel==='spring'){
-      const edges=this.edges,K=this.edgeK,lin=this.edgeLin;
-      for(let e=0;e<this.edgeCount;e++){
-        const a=3*edges[2*e],b=3*edges[2*e+1],dx=p[b]-p[a],dy=p[b+1]-p[a+1],dz=p[b+2]-p[a+2],nx=lin[4*e],ny=lin[4*e+1],nz=lin[4*e+2],g=lin[4*e+3];
+      const edges=this.edges,K=this.edgeK,lin=this.edgeLin,count=this.edgeCount;
+      for(let e=0,e2=0,e4=0;e<count;e++,e2+=2,e4+=4){
+        const a=3*edges[e2],b=3*edges[e2+1],dx=p[b]-p[a],dy=p[b+1]-p[a+1],dz=p[b+2]-p[a+2],nx=lin[e4],ny=lin[e4+1],nz=lin[e4+2],g=lin[e4+3];
         const along=(K[e]-g)*(dx*nx+dy*ny+dz*nz),fx=along*nx+g*dx,fy=along*ny+g*dy,fz=along*nz+g*dz;
         out[a]-=fx;out[a+1]-=fy;out[a+2]-=fz;out[b]+=fx;out[b+1]+=fy;out[b+2]+=fz;
       }
       return;
     }
-    const tri=this.triangles,inv=this.triInv,area=this.triArea,lin=this.triLin,nu=this.poissonRatio,Yv=this.membraneStiffness/(1-nu*nu),mu2=Yv*(1-nu),Q=this.triQ,ortho=Q.length>0;
-    for(let k=0;k<this.triangleCount;k++){
-      const a=3*tri[3*k],b=3*tri[3*k+1],c=3*tri[3*k+2],i0=inv[3*k],i1=inv[3*k+1],i2=inv[3*k+2],A=area[k],o=9*k;
-      const ux=p[b]-p[a],uy=p[b+1]-p[a+1],uz=p[b+2]-p[a+2],vx=p[c]-p[a],vy=p[c+1]-p[a+1],vz=p[c+2]-p[a+2];
-      const d1x=ux*i0,d1y=uy*i0,d1z=uz*i0,d2x=ux*i1+vx*i2,d2y=uy*i1+vy*i2,d2z=uz*i1+vz*i2;
-      const f1x=lin[o],f1y=lin[o+1],f1z=lin[o+2],f2x=lin[o+3],f2y=lin[o+4],f2z=lin[o+5],t11=lin[o+6],t22=lin[o+7],t12=lin[o+8];
-      const e11=f1x*d1x+f1y*d1y+f1z*d1z,e22=f2x*d2x+f2y*d2y+f2z*d2z,e12=.5*(f1x*d2x+f1y*d2y+f1z*d2z+f2x*d1x+f2y*d1y+f2z*d1z);
-      let s11:number,s22:number,s12:number;
-      if(ortho){const q=6*k,g=2*e12;s11=Q[q]*e11+Q[q+2]*e22+Q[q+3]*g;s22=Q[q+2]*e11+Q[q+1]*e22+Q[q+4]*g;s12=Q[q+3]*e11+Q[q+4]*e22+Q[q+5]*g;}
-      else{s11=Yv*(e11+nu*e22);s22=Yv*(e22+nu*e11);s12=mu2*e12;}
-      const p1x=d1x*t11+d2x*t12+f1x*s11+f2x*s12,p1y=d1y*t11+d2y*t12+f1y*s11+f2y*s12,p1z=d1z*t11+d2z*t12+f1z*s11+f2z*s12;
-      const p2x=d1x*t12+d2x*t22+f1x*s12+f2x*s22,p2y=d1y*t12+d2y*t22+f1y*s12+f2y*s22,p2z=d1z*t12+d2z*t22+f1z*s12+f2z*s22;
-      const bx=A*(p1x*i0+p2x*i1),by=A*(p1y*i0+p2y*i1),bz=A*(p1z*i0+p2z*i1),cx=A*p2x*i2,cy=A*p2y*i2,cz=A*p2z*i2;
-      out[b]+=bx;out[b+1]+=by;out[b+2]+=bz;out[c]+=cx;out[c+1]+=cy;out[c+2]+=cz;out[a]-=bx+cx;out[a+1]-=by+cy;out[a+2]-=bz+cz;
+    const tri=this.triangles,inv=this.triInv,area=this.triArea,lin=this.triLin,Q=this.triQ,count=this.triangleCount;
+    if(Q.length>0){
+      for(let k=0,k3=0,k6=0,k9=0;k<count;k++,k3+=3,k6+=6,k9+=9){
+        const a=3*tri[k3],b=3*tri[k3+1],c=3*tri[k3+2],i0=inv[k3],i1=inv[k3+1],i2=inv[k3+2],A=area[k];
+        const pa0=p[a],pa1=p[a+1],pa2=p[a+2];
+        const ux=p[b]-pa0,uy=p[b+1]-pa1,uz=p[b+2]-pa2,vx=p[c]-pa0,vy=p[c+1]-pa1,vz=p[c+2]-pa2;
+        const d1x=ux*i0,d1y=uy*i0,d1z=uz*i0,d2x=ux*i1+vx*i2,d2y=uy*i1+vy*i2,d2z=uz*i1+vz*i2;
+        const f1x=lin[k9],f1y=lin[k9+1],f1z=lin[k9+2],f2x=lin[k9+3],f2y=lin[k9+4],f2z=lin[k9+5],t11=lin[k9+6],t22=lin[k9+7],t12=lin[k9+8];
+        const e11=f1x*d1x+f1y*d1y+f1z*d1z,e22=f2x*d2x+f2y*d2y+f2z*d2z,g=2*(.5*(f1x*d2x+f1y*d2y+f1z*d2z+f2x*d1x+f2y*d1y+f2z*d1z));
+        const q0=Q[k6],q1=Q[k6+1],q2=Q[k6+2],q3=Q[k6+3],q4=Q[k6+4],q5=Q[k6+5];
+        const s11=q0*e11+q2*e22+q3*g,s22=q2*e11+q1*e22+q4*g,s12=q3*e11+q4*e22+q5*g;
+        const p1x=d1x*t11+d2x*t12+f1x*s11+f2x*s12,p1y=d1y*t11+d2y*t12+f1y*s11+f2y*s12,p1z=d1z*t11+d2z*t12+f1z*s11+f2z*s12;
+        const p2x=d1x*t12+d2x*t22+f1x*s12+f2x*s22,p2y=d1y*t12+d2y*t22+f1y*s12+f2y*s22,p2z=d1z*t12+d2z*t22+f1z*s12+f2z*s22;
+        const bx=A*(p1x*i0+p2x*i1),by=A*(p1y*i0+p2y*i1),bz=A*(p1z*i0+p2z*i1),cx=A*p2x*i2,cy=A*p2y*i2,cz=A*p2z*i2;
+        out[b]+=bx;out[b+1]+=by;out[b+2]+=bz;out[c]+=cx;out[c+1]+=cy;out[c+2]+=cz;out[a]-=bx+cx;out[a+1]-=by+cy;out[a+2]-=bz+cz;
+      }
+    }else{
+      const nu=this.poissonRatio,Yv=this.membraneStiffness/(1-nu*nu),mu2=Yv*(1-nu);
+      for(let k=0,k3=0,k9=0;k<count;k++,k3+=3,k9+=9){
+        const a=3*tri[k3],b=3*tri[k3+1],c=3*tri[k3+2],i0=inv[k3],i1=inv[k3+1],i2=inv[k3+2],A=area[k];
+        const pa0=p[a],pa1=p[a+1],pa2=p[a+2];
+        const ux=p[b]-pa0,uy=p[b+1]-pa1,uz=p[b+2]-pa2,vx=p[c]-pa0,vy=p[c+1]-pa1,vz=p[c+2]-pa2;
+        const d1x=ux*i0,d1y=uy*i0,d1z=uz*i0,d2x=ux*i1+vx*i2,d2y=uy*i1+vy*i2,d2z=uz*i1+vz*i2;
+        const f1x=lin[k9],f1y=lin[k9+1],f1z=lin[k9+2],f2x=lin[k9+3],f2y=lin[k9+4],f2z=lin[k9+5],t11=lin[k9+6],t22=lin[k9+7],t12=lin[k9+8];
+        const e11=f1x*d1x+f1y*d1y+f1z*d1z,e22=f2x*d2x+f2y*d2y+f2z*d2z,e12=.5*(f1x*d2x+f1y*d2y+f1z*d2z+f2x*d1x+f2y*d1y+f2z*d1z);
+        const s11=Yv*(e11+nu*e22),s22=Yv*(e22+nu*e11),s12=mu2*e12;
+        const p1x=d1x*t11+d2x*t12+f1x*s11+f2x*s12,p1y=d1y*t11+d2y*t12+f1y*s11+f2y*s12,p1z=d1z*t11+d2z*t12+f1z*s11+f2z*s12;
+        const p2x=d1x*t12+d2x*t22+f1x*s12+f2x*s22,p2y=d1y*t12+d2y*t22+f1y*s12+f2y*s22,p2z=d1z*t12+d2z*t22+f1z*s12+f2z*s22;
+        const bx=A*(p1x*i0+p2x*i1),by=A*(p1y*i0+p2y*i1),bz=A*(p1z*i0+p2z*i1),cx=A*p2x*i2,cy=A*p2y*i2,cz=A*p2z*i2;
+        out[b]+=bx;out[b+1]+=by;out[b+2]+=bz;out[c]+=cx;out[c+1]+=cy;out[c+2]+=cz;out[a]-=bx+cx;out[a+1]-=by+cy;out[a+2]-=bz+cz;
+      }
     }
   }
   private membraneDiagonal():void {
@@ -1229,9 +1246,15 @@ export class Cloth {
     return added;
   }
   /** Contact energy: a one-sided spring along each plane's normal and a stick spring across it, capped at mu times the normal force of the last iterate. */
+  private activeContactSlots=new Int32Array(0);private activeContactCount=-1;
   private contacts(y:Float64Array,G:Float64Array|null):number {
     const n=this.nodeCount,cBody=this.cBody,c=this.cData,lin=this.cLin,off=this.contactOffset,tail=3*n;let energy=0;
-    for(let slot=0;slot<SLOTS*n;slot++){
+    let activeCount=0;
+    if(G){
+      if(this.activeContactSlots.length<SLOTS*n)this.activeContactSlots=new Int32Array(SLOTS*n);
+    }
+    const activeSlots=this.activeContactSlots;
+    for(let slot=0,end=SLOTS*n;slot<end;slot++){
       const bi=cBody[slot];if(bi<0)continue;
       const i=(slot/SLOTS)|0,b=this.bodies[bi],R=b.R,o=14*slot,l=12*slot,t=tail+6*bi,k=this.contactStiffness(i);
       const tx=y[t+3],ty=y[t+4],tz=y[t+5];
@@ -1252,28 +1275,35 @@ export class Cloth {
         }
       }
       const cap=b.friction*c[o+12];
-      if(!(cap>0))continue;
-      // Tangential offset from the anchor, in the body frame.
-      const ax=R[0]*c[o+9]+R[1]*c[o+10]+R[2]*c[o+11],ay=R[3]*c[o+9]+R[4]*c[o+10]+R[5]*c[o+11],az=R[6]*c[o+9]+R[7]*c[o+10]+R[8]*c[o+11];
-      let wx=sx-ax,wy=sy-ay,wz=sz-az;const wn=wx*nx+wy*ny+wz*nz;wx-=wn*nx;wy-=wn*ny;wz-=wn*nz;
-      const w=Math.hypot(wx,wy,wz);
-      if(w===0)continue;
-      let fx:number,fy:number,fz:number;
-      this.energyStored+=k*w<=cap?.5*k*w*w:.5*cap*cap/k;
-      if(k*w<=cap){energy+=.5*k*w*w;fx=k*wx;fy=k*wy;fz=k*wz;if(G){lin[l+7]=k;lin[l+8]=0;}}
-      else{energy+=cap*w-.5*cap*cap/k;fx=cap*wx/w;fy=cap*wy/w;fz=cap*wz/w;if(G){lin[l+7]=cap/w;lin[l+8]=-cap/w;lin[l+9]=wx/w;lin[l+10]=wy/w;lin[l+11]=wz/w;}}
-      if(G){
-        // Node: (1 + [theta]x) f. Body: the opposite force, and the torque f x e.
-        const gx=fx+(ty*fz-tz*fy),gy=fy+(tz*fx-tx*fz),gz=fz+(tx*fy-ty*fx);
-        G[3*i]+=gx;G[3*i+1]+=gy;G[3*i+2]+=gz;G[t]-=gx;G[t+1]-=gy;G[t+2]-=gz;
-        G[t+3]+=fy*ez-fz*ey;G[t+4]+=fz*ex-fx*ez;G[t+5]+=fx*ey-fy*ex;
+      if(cap>0){
+        // Tangential offset from the anchor, in the body frame.
+        const ax=R[0]*c[o+9]+R[1]*c[o+10]+R[2]*c[o+11],ay=R[3]*c[o+9]+R[4]*c[o+10]+R[5]*c[o+11],az=R[6]*c[o+9]+R[7]*c[o+10]+R[8]*c[o+11];
+        let wx=sx-ax,wy=sy-ay,wz=sz-az;const wn=wx*nx+wy*ny+wz*nz;wx-=wn*nx;wy-=wn*ny;wz-=wn*nz;
+        const w=Math.hypot(wx,wy,wz);
+        if(w!==0){
+          let fx:number,fy:number,fz:number;
+          this.energyStored+=k*w<=cap?.5*k*w*w:.5*cap*cap/k;
+          if(k*w<=cap){energy+=.5*k*w*w;fx=k*wx;fy=k*wy;fz=k*wz;if(G){lin[l+7]=k;lin[l+8]=0;}}
+          else{energy+=cap*w-.5*cap*cap/k;fx=cap*wx/w;fy=cap*wy/w;fz=cap*wz/w;if(G){lin[l+7]=cap/w;lin[l+8]=-cap/w;lin[l+9]=wx/w;lin[l+10]=wy/w;lin[l+11]=wz/w;}}
+          if(G){
+            // Node: (1 + [theta]x) f. Body: the opposite force, and the torque f x e.
+            const gx=fx+(ty*fz-tz*fy),gy=fy+(tz*fx-tx*fz),gz=fz+(tx*fy-ty*fx);
+            G[3*i]+=gx;G[3*i+1]+=gy;G[3*i+2]+=gz;G[t]-=gx;G[t+1]-=gy;G[t+2]-=gz;
+            G[t+3]+=fy*ez-fz*ey;G[t+4]+=fz*ex-fx*ez;G[t+5]+=fx*ey-fy*ex;
+          }
+        }
       }
+      if(G&&(lin[l]!==0||lin[l+7]!==0))activeSlots[activeCount++]=slot;
     }
+    if(G)this.activeContactCount=activeCount;
     return energy;
   }
   private contactProduct(p:Float64Array,out:Float64Array):void {
+    if(this.activeContactCount===0)return;
     const n=this.nodeCount,cBody=this.cBody,c=this.cData,lin=this.cLin,y=this.y,tail=3*n;
-    for(let slot=0;slot<SLOTS*n;slot++){
+    const useList=this.activeContactCount>0,list=this.activeContactSlots,end=useList?this.activeContactCount:SLOTS*n;
+    for(let idx=0;idx<end;idx++){
+      const slot=useList?list[idx]:idx;
       const bi=cBody[slot];if(bi<0)continue;
       const l=12*slot,k=lin[l],a=lin[l+7];if(k===0&&a===0)continue;
       const i=(slot/SLOTS)|0,b=this.bodies[bi],t=tail+6*bi;
@@ -1296,8 +1326,11 @@ export class Cloth {
     }
   }
   private contactDiagonal():void {
+    if(this.activeContactCount===0)return;
     const n=this.nodeCount,cBody=this.cBody,lin=this.cLin,D=this.diag,BD=this.bodyDiag,y=this.y,tail=3*n;
-    for(let slot=0;slot<SLOTS*n;slot++){
+    const useList=this.activeContactCount>0,list=this.activeContactSlots,end=useList?this.activeContactCount:SLOTS*n;
+    for(let idx=0;idx<end;idx++){
+      const slot=useList?list[idx]:idx;
       const bi=cBody[slot];if(bi<0)continue;
       const l=12*slot,k=lin[l],a=lin[l+7];if(k===0&&a===0)continue;
       const i=(slot/SLOTS)|0,d=6*i,bd=12*bi,mx=lin[l+1],my=lin[l+2],mz=lin[l+3],rx=lin[l+4],ry=lin[l+5],rz=lin[l+6];
@@ -1570,35 +1603,65 @@ export class Cloth {
       if(b.attached>0){G[t+3]+=J[0]*q[0]+J[3]*q[1]+J[6]*q[2];G[t+4]+=J[1]*q[0]+J[4]*q[1]+J[7]*q[2];G[t+5]+=J[2]*q[0]+J[5]*q[1]+J[8]*q[2];}
     }
   }
+  private pinnedList:Int32Array=new Int32Array(0);private pinnedDirty=true;
+  private ensurePinned():Int32Array {
+    if(!this.pinnedDirty)return this.pinnedList;
+    const n=this.nodeCount,kind=this.kind;let count=0;
+    for(let i=0;i<n;i++)if(kind[i]===PINNED)count++;
+    const list=new Int32Array(count);let k=0;
+    for(let i=0;i<n;i++)if(kind[i]===PINNED)list[k++]=3*i;
+    this.pinnedList=list;this.pinnedDirty=false;return list;
+  }
   /** out = H p for the Hessian stored by the last evaluate with a gradient. p is in the unknowns. */
   private product(p:Float64Array,out:Float64Array):void {
-    const n=this.nodeCount,tail=3*n,e=this.cgE,r=this.attR,m=this.masses,s=this.ih2+this.dragRate;
-    e.set(p);
-    for(let i=0;i<n;i++){
-      if(this.kind[i]!==ATTACHED)continue;
-      // dx = dc + (J dtheta) x (R r).
-      const b=this.bodies[this.attBody[i]],t=tail+6*this.attBody[i],R=b.Rt,J=b.Jl,ax=r[3*i],ay=r[3*i+1],az=r[3*i+2],px=p[t+3],py=p[t+4],pz=p[t+5];
-      const rx=R[0]*ax+R[1]*ay+R[2]*az,ry=R[3]*ax+R[4]*ay+R[5]*az,rz=R[6]*ax+R[7]*ay+R[8]*az;
-      const tx=J[0]*px+J[1]*py+J[2]*pz,ty=J[3]*px+J[4]*py+J[5]*pz,tz=J[6]*px+J[7]*py+J[8]*pz;
-      e[3*i]=p[t]+ty*rz-tz*ry;e[3*i+1]=p[t+1]+tz*rx-tx*rz;e[3*i+2]=p[t+2]+tx*ry-ty*rx;
+    const n=this.nodeCount,tail=3*n,m=this.masses,s=this.ih2+this.dragRate,kind=this.kind,bodies=this.bodies,nb=bodies.length;
+    let hasAttached=false,hasSolved=false;
+    for(let bi=0;bi<nb;bi++){if(bodies[bi].attached>0)hasAttached=true;if(bodies[bi].solved)hasSolved=true;}
+    let e:Float64Array;
+    if(hasAttached){
+      e=this.cgE;const r=this.attR;e.set(p);
+      for(let i=0;i<n;i++){
+        if(kind[i]!==ATTACHED)continue;
+        // dx = dc + (J dtheta) x (R r).
+        const b=bodies[this.attBody[i]],t=tail+6*this.attBody[i],R=b.Rt,J=b.Jl,ax=r[3*i],ay=r[3*i+1],az=r[3*i+2],px=p[t+3],py=p[t+4],pz=p[t+5];
+        const rx=R[0]*ax+R[1]*ay+R[2]*az,ry=R[3]*ax+R[4]*ay+R[5]*az,rz=R[6]*ax+R[7]*ay+R[8]*az;
+        const tx=J[0]*px+J[1]*py+J[2]*pz,ty=J[3]*px+J[4]*py+J[5]*pz,tz=J[6]*px+J[7]*py+J[8]*pz;
+        e[3*i]=p[t]+ty*rz-tz*ry;e[3*i+1]=p[t+1]+tz*rx-tx*rz;e[3*i+2]=p[t+2]+tx*ry-ty*rx;
+      }
+      out.fill(0);
+      for(let i=0;i<n;i++){if(kind[i]===PINNED)continue;const a=m[i]*s,o=3*i;out[o]=a*e[o];out[o+1]=a*e[o+1];out[o+2]=a*e[o+2];}
+    }else{
+      e=p;
+      for(let i=0,o=0;i<n;i++,o+=3){
+        if(kind[i]===PINNED){out[o]=0;out[o+1]=0;out[o+2]=0;}
+        else{const a=m[i]*s;out[o]=a*p[o];out[o+1]=a*p[o+1];out[o+2]=a*p[o+2];}
+      }
+      for(let j=tail,sz=this.size;j<sz;j++)out[j]=0;
     }
-    out.fill(0);
-    for(let i=0;i<n;i++){if(this.kind[i]===PINNED)continue;const a=m[i]*s,o=3*i;out[o]=a*e[o];out[o+1]=a*e[o+1];out[o+2]=a*e[o+2];}
     this.membraneProduct(e,out);this.bendProduct(e,out);
     if(this.barRest.length>0)this.cableProduct(e,out);
-    if(this.bodies.length>0)this.contactProduct(e,out);
+    if(nb>0)this.contactProduct(e,out);
     if(this.pairCount>0)this.selfProduct(e,out);
-    this.reduce(out,false);
-    const sb=this.ih2/this.alpha;
-    for(let bi=0;bi<this.bodies.length;bi++){
-      const b=this.bodies[bi];if(!b.solved)continue;
-      const t=tail+6*bi,I=b.Iw,wx=p[t+3],wy=p[t+4],wz=p[t+5];
-      out[t]+=sb*b.mass*p[t];out[t+1]+=sb*b.mass*p[t+1];out[t+2]+=sb*b.mass*p[t+2];
-      out[t+3]+=sb*(I[0]*wx+I[1]*wy+I[2]*wz);out[t+4]+=sb*(I[3]*wx+I[4]*wy+I[5]*wz);out[t+5]+=sb*(I[6]*wx+I[7]*wy+I[8]*wz);
+    if(hasAttached){
+      this.reduce(out,false);
+    }else{
+      const pinned=this.ensurePinned();
+      for(let k=0;k<pinned.length;k++){const o=pinned[k];out[o]=0;out[o+1]=0;out[o+2]=0;}
+      for(let bi=0;bi<nb;bi++){if(!bodies[bi].solved){const t=tail+6*bi;out[t]=out[t+1]=out[t+2]=out[t+3]=out[t+4]=out[t+5]=0;}}
+    }
+    if(hasSolved){
+      const sb=this.ih2/this.alpha;
+      for(let bi=0;bi<nb;bi++){
+        const b=bodies[bi];if(!b.solved)continue;
+        const t=tail+6*bi,I=b.Iw,wx=p[t+3],wy=p[t+4],wz=p[t+5];
+        out[t]+=sb*b.mass*p[t];out[t+1]+=sb*b.mass*p[t+1];out[t+2]+=sb*b.mass*p[t+2];
+        out[t+3]+=sb*(I[0]*wx+I[1]*wy+I[2]*wz);out[t+4]+=sb*(I[3]*wx+I[4]*wy+I[5]*wz);out[t+5]+=sb*(I[6]*wx+I[7]*wy+I[8]*wz);
+      }
     }
   }
   /** Inverse 3x3 blocks of the Hessian's diagonal: one per node, two per body (translation, rotation). */
   private precondition():void {
+    this.pinnedDirty=true;
     const n=this.nodeCount,D=this.diag,BD=this.bodyDiag,m=this.masses,s=this.ih2+this.dragRate,r=this.attR;
     D.fill(0);BD.fill(0);
     this.membraneDiagonal();this.bendDiagonal();
@@ -1630,11 +1693,10 @@ export class Cloth {
     }
   }
   private applyPreconditioner(r:Float64Array,z:Float64Array):void {
-    const n=this.nodeCount,P=this.pinv,tail=3*n;
-    for(let i=0;i<n;i++){
-      const o=3*i;
-      if(this.kind[i]!==FREE){z[o]=z[o+1]=z[o+2]=0;continue;}
-      const q=9*i,a=r[o],b=r[o+1],c=r[o+2];
+    const n=this.nodeCount,P=this.pinv,tail=3*n,kind=this.kind;
+    for(let i=0,o=0,q=0;i<n;i++,o+=3,q+=9){
+      if(kind[i]!==FREE){z[o]=z[o+1]=z[o+2]=0;continue;}
+      const a=r[o],b=r[o+1],c=r[o+2];
       z[o]=P[q]*a+P[q+1]*b+P[q+2]*c;z[o+1]=P[q+3]*a+P[q+4]*b+P[q+5]*c;z[o+2]=P[q+6]*a+P[q+7]*b+P[q+8]*c;
     }
     const BP=this.bodyPinv;
@@ -1649,7 +1711,8 @@ export class Cloth {
   }
   /** Preconditioned conjugate gradients for H p = -G. The result is in cgP's companion, this.trial; returns its slope G.p. */
   private solveDirection():number {
-    const size=this.size,G=this.G,x=this.trial,r=this.cgR,z=this.cgZ,p=this.cgP,A=this.cgA;
+    const size=this.size,n=this.nodeCount,tail=3*n,G=this.G,x=this.trial,r=this.cgR,z=this.cgZ,p=this.cgP,A=this.cgA;
+    const P=this.pinv,BP=this.bodyPinv,kind=this.kind,bodies=this.bodies,nb=bodies.length;
     x.fill(0);
     for(let i=0;i<size;i++)r[i]=-G[i];
     this.applyPreconditioner(r,z);
@@ -1660,9 +1723,28 @@ export class Cloth {
       let pAp=0;for(let i=0;i<size;i++)pAp+=p[i]*A[i];
       if(!(pAp>0))break;
       const a=rz/pAp;
-      for(let i=0;i<size;i++){x[i]+=a*p[i];r[i]-=a*A[i];}
-      this.applyPreconditioner(r,z);
-      let next=0;for(let i=0;i<size;i++)next+=r[i]*z[i];
+      // Fused x += a*p, r -= a*A, z = P r, next = r.z (identical element order 0..size-1).
+      let next=0;
+      for(let i=0,o=0,q=0;i<n;i++,o+=3,q+=9){
+        x[o]+=a*p[o];x[o+1]+=a*p[o+1];x[o+2]+=a*p[o+2];
+        const r0=r[o]-a*A[o],r1=r[o+1]-a*A[o+1],r2=r[o+2]-a*A[o+2];
+        r[o]=r0;r[o+1]=r1;r[o+2]=r2;
+        if(kind[i]!==FREE){z[o]=0;z[o+1]=0;z[o+2]=0;continue;}
+        const z0=P[q]*r0+P[q+1]*r1+P[q+2]*r2,z1=P[q+3]*r0+P[q+4]*r1+P[q+5]*r2,z2=P[q+6]*r0+P[q+7]*r1+P[q+8]*r2;
+        z[o]=z0;z[o+1]=z1;z[o+2]=z2;
+        next+=r0*z0;next+=r1*z1;next+=r2*z2;
+      }
+      for(let bi=0;bi<nb;bi++){
+        const t=tail+6*bi;
+        for(let k=0;k<6;k++){x[t+k]+=a*p[t+k];r[t+k]-=a*A[t+k];}
+        if(!bodies[bi].solved){z[t]=z[t+1]=z[t+2]=z[t+3]=z[t+4]=z[t+5]=0;continue;}
+        for(let h=0;h<2;h++){
+          const q=18*bi+9*h,o=t+3*h,r0=r[o],r1=r[o+1],r2=r[o+2];
+          const z0=BP[q]*r0+BP[q+1]*r1+BP[q+2]*r2,z1=BP[q+3]*r0+BP[q+4]*r1+BP[q+5]*r2,z2=BP[q+6]*r0+BP[q+7]*r1+BP[q+8]*r2;
+          z[o]=z0;z[o+1]=z1;z[o+2]=z2;
+          next+=r0*z0;next+=r1*z1;next+=r2*z2;
+        }
+      }
       const beta=next/rz;rz=next;
       for(let i=0;i<size;i++)p[i]=z[i]+beta*p[i];
     }

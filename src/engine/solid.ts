@@ -206,7 +206,7 @@ export function vonMisesStress(t:ArrayLike<number>,offset=0):number {
  */
 /** What an exact checkpoint of a SolidBody holds: every field it has (displacements, velocities, loads, constraints, the
  * integrator's history, the corotational frames, the plastic and concrete state). The concrete return mapping is scratch. */
-const SOLID_FIELDS:FieldOptions={label:'SolidBody',skip:['creturn','cnonlocal','rebar','ldl','nW','nT','nU1','nU2','nU2Old','nD','eG','eP','eD','ringStart','ringNodes','nodeElementStart','nodeElements','mark','ringVector','keScratch','eH']};
+const SOLID_FIELDS:FieldOptions={label:'SolidBody',skip:['creturn','cnonlocal','rebar','ldl','tetSlots','ringSlots','nW','nT','nU1','nU2','nU2Old','nD','eG','eP','eD','ringStart','ringNodes','nodeElementStart','nodeElements','mark','ringVector','keScratch','eH']};
 /** Inner iterations above which the next Newton iteration forms a new factorization (`linearSolver: 'ldl'`). */
 export const LDL_REFACTOR_ITERATIONS=8;
 /** Newton iterations that use the diagonal preconditioner after a factorization met an indefinite tangent. */
@@ -863,9 +863,64 @@ export class SolidBody {
   /** out = K x with the tangent stiffness of `model` linearised with `lin`. */
   private stiffness(model:SolidModel,lin:Float64Array,x:Float64Array,out:Float64Array,plastic=false):void {
     if(this.avg){this.stiffnessNodal(model,lin,x,out,plastic);return;}
+    if(model==='green-lagrange'&&plastic&&this.creturn&&this.veBranches.length===0){this.stiffnessGreenConcrete(lin,x,out);return;}
     out.fill(0);
     for(let e=0;e<this.tetCount;e++){this.gradient(e,x);this.tangent(e,model,lin,plastic);this.scatter(e,out);}
     if(plastic&&this.rebar)this.rebar.tangent(model==='linear',x,out);
+  }
+  /** Bit-exact specialization of `stiffness` for `green-lagrange` + concrete law: identical arithmetic order, zero scratch churn. */
+  private stiffnessGreenConcrete(lin:Float64Array,x:Float64Array,out:Float64Array):void {
+    const count=this.tetCount,t=this.tets,g=this.grad,V=this.elementVolume,eroded=this.eroded,cdirty=this.cdirty,ctan=this.ctan;
+    out.fill(0);
+    let last=-1,lh0=0,lh1=0,lh2=0,lh3=0,lh4=0,lh5=0,lh6=0,lh7=0,lh8=0;
+    let lt0=0,lt1=0,lt2=0,lt3=0,lt4=0,lt5=0,lp0=0,lp1=0,lp2=0,lp3=0,lp4=0,lp5=0,lp6=0,lp7=0,lp8=0;
+    for(let e=0;e<count;e++){
+      if(eroded[e]){
+        if(e===count-1){
+          const o=12*e,a=4*e;let h0=0,h1=0,h2=0,h3=0,h4=0,h5=0,h6=0,h7=0,h8=0;
+          for(let q=0;q<4;q++){const n=3*t[a+q],gx=g[o+3*q],gy=g[o+3*q+1],gz=g[o+3*q+2],ux=x[n],uy=x[n+1],uz=x[n+2];h0+=ux*gx;h1+=ux*gy;h2+=ux*gz;h3+=uy*gx;h4+=uy*gy;h5+=uy*gz;h6+=uz*gx;h7+=uz*gy;h8+=uz*gz;}
+          const H=this.H;H[0]=h0;H[1]=h1;H[2]=h2;H[3]=h3;H[4]=h4;H[5]=h5;H[6]=h6;H[7]=h7;H[8]=h8;this.P.fill(0);
+        }
+        continue;
+      }
+      if(cdirty[e])this.concreteTangentForm(e);
+      const o=12*e,a=4*e;let b0=0,b1=0,b2=0,b3=0,b4=0,b5=0,b6=0,b7=0,b8=0;
+      for(let q=0;q<4;q++){
+        const n=3*t[a+q],gx=g[o+3*q],gy=g[o+3*q+1],gz=g[o+3*q+2],ux=x[n],uy=x[n+1],uz=x[n+2];
+        b0+=ux*gx;b1+=ux*gy;b2+=ux*gz;b3+=uy*gx;b4+=uy*gy;b5+=uy*gz;b6+=uz*gx;b7+=uz*gy;b8+=uz*gz;
+      }
+      const l=16*e;
+      const f0=lin[l],f1=lin[l+1],f2=lin[l+2],f3=lin[l+3],f4=lin[l+4],f5=lin[l+5],f6=lin[l+6],f7=lin[l+7],f8=lin[l+8];
+      const v0=f0*b0+f3*b3+f6*b6,v1=f1*b1+f4*b4+f7*b7,v2=f2*b2+f5*b5+f8*b8;
+      const v3=2*(.5*(f1*b2+f4*b5+f7*b8+f2*b1+f5*b4+f8*b7)),v4=2*(.5*(f0*b2+f3*b5+f6*b8+f2*b0+f5*b3+f8*b6)),v5=2*(.5*(f0*b1+f3*b4+f6*b7+f1*b0+f4*b3+f7*b6));
+      const s=21*e;
+      const t0=ctan[s]*v0+ctan[s+1]*v1+ctan[s+2]*v2+ctan[s+3]*v3+ctan[s+4]*v4+ctan[s+5]*v5;
+      const t1=ctan[s+1]*v0+ctan[s+6]*v1+ctan[s+7]*v2+ctan[s+8]*v3+ctan[s+9]*v4+ctan[s+10]*v5;
+      const t2=ctan[s+2]*v0+ctan[s+7]*v1+ctan[s+11]*v2+ctan[s+12]*v3+ctan[s+13]*v4+ctan[s+14]*v5;
+      const t3=ctan[s+3]*v0+ctan[s+8]*v1+ctan[s+12]*v2+ctan[s+15]*v3+ctan[s+16]*v4+ctan[s+17]*v5;
+      const t4=ctan[s+4]*v0+ctan[s+9]*v1+ctan[s+13]*v2+ctan[s+16]*v3+ctan[s+18]*v4+ctan[s+19]*v5;
+      const t5=ctan[s+5]*v0+ctan[s+10]*v1+ctan[s+14]*v2+ctan[s+17]*v3+ctan[s+19]*v4+ctan[s+20]*v5;
+      const sxx=lin[l+9],syy=lin[l+10],szz=lin[l+11],syz=lin[l+12],sxz=lin[l+13],sxy=lin[l+14];
+      const p0=b0*sxx+b1*sxy+b2*sxz+f0*t0+f1*t5+f2*t4,p1=b0*sxy+b1*syy+b2*syz+f0*t5+f1*t1+f2*t3,p2=b0*sxz+b1*syz+b2*szz+f0*t4+f1*t3+f2*t2;
+      const p3=b3*sxx+b4*sxy+b5*sxz+f3*t0+f4*t5+f5*t4,p4=b3*sxy+b4*syy+b5*syz+f3*t5+f4*t1+f5*t3,p5=b3*sxz+b4*syz+b5*szz+f3*t4+f4*t3+f5*t2;
+      const p6=b6*sxx+b7*sxy+b8*sxz+f6*t0+f7*t5+f8*t4,p7=b6*sxy+b7*syy+b8*syz+f6*t5+f7*t1+f8*t3,p8=b6*sxz+b7*syz+b8*szz+f6*t4+f7*t3+f8*t2;
+      const Ve=V[e];
+      for(let q=0;q<4;q++){
+        const n=3*t[a+q],gx=Ve*g[o+3*q],gy=Ve*g[o+3*q+1],gz=Ve*g[o+3*q+2];
+        out[n]+=p0*gx+p1*gy+p2*gz;out[n+1]+=p3*gx+p4*gy+p5*gz;out[n+2]+=p6*gx+p7*gy+p8*gz;
+      }
+      last=e;lh0=b0;lh1=b1;lh2=b2;lh3=b3;lh4=b4;lh5=b5;lh6=b6;lh7=b7;lh8=b8;
+      lt0=t0;lt1=t1;lt2=t2;lt3=t3;lt4=t4;lt5=t5;
+      lp0=p0;lp1=p1;lp2=p2;lp3=p3;lp4=p4;lp5=p5;lp6=p6;lp7=p7;lp8=p8;
+    }
+    if(last>=0){
+      const H=this.H,B=this.B,T=this.T,P=this.P;
+      if(last===count-1){H[0]=lh0;H[1]=lh1;H[2]=lh2;H[3]=lh3;H[4]=lh4;H[5]=lh5;H[6]=lh6;H[7]=lh7;H[8]=lh8;}
+      B[0]=lh0;B[1]=lh1;B[2]=lh2;B[3]=lh3;B[4]=lh4;B[5]=lh5;B[6]=lh6;B[7]=lh7;B[8]=lh8;
+      T[0]=lt0;T[1]=lt1;T[2]=lt2;T[3]=lt3;T[4]=lt4;T[5]=lt5;
+      if(last===count-1){P[0]=lp0;P[1]=lp1;P[2]=lp2;P[3]=lp3;P[4]=lp4;P[5]=lp5;P[6]=lp6;P[7]=lp7;P[8]=lp8;}
+    }
+    if(this.rebar)this.rebar.tangent(false,x,out);
   }
 
   // ---- Nodally averaged element (tet4-nodal) ----
@@ -876,13 +931,17 @@ export class SolidBody {
    * of their volume W_n. Its gradient adds pi_e G_e to each element's stress, pi_e the mean of U'(theta_n) over its four nodes and
    * G_e = d theta_e / d H. Viscoelastic bodies scale the whole elastic energy, as for tet4. */
   private elasticNodal(u:Float64Array,fint:Float64Array|null,lin:Float64Array|null):number {
-    const nW=this.nW,nT=this.nT,nU1=this.nU1,V=this.elementVolume,t=this.tets,eG=this.eG,eP=this.eP,P=this.P,G=this.G9,model=this.model;
+    const nW=this.nW,nT=this.nT,nU1=this.nU1,V=this.elementVolume,t=this.tets,eG=this.eG,eP=this.eP,P=this.P,G=this.G9,H=this.H,model=this.model;
+    const ve=this.veBranches.length>0&&!this.relaxed,reporting=this.reporting,saveH=ve&&!reporting;
+    if(saveH&&this.eH.length!==9*this.tetCount)this.eH=new Float64Array(9*this.tetCount);
+    const eH=this.eH;
     nW.fill(0);nT.fill(0);let energy=0;
     for(let e=0;e<this.tetCount;e++){
       if(!this.live(e))continue;
       this.gradient(e,u);const w=this.piolaElastic(e,lin);
       if(!(w<Infinity))return Infinity;
       energy+=V[e]*w;const o=9*e;for(let q=0;q<9;q++)eP[o+q]=P[q];
+      if(saveH)for(let q=0;q<9;q++)eH[o+q]=H[q];
       if(model!=='linear')for(let q=0;q<9;q++)eG[o+q]=G[q];
       const theta=this.vol,wq=V[e]/4;
       for(let q=0;q<4;q++){const n=t[4*e+q];nW[n]+=wq;nT[n]+=wq*theta;}
@@ -897,10 +956,11 @@ export class SolidBody {
       }else{nodal+=W*.5*K*theta*theta;nU1[n]=K*theta;if(lin)this.nU2[n]=K;}
     }
     energy+=nodal;
-    const ve=this.veBranches.length>0&&!this.relaxed,reporting=this.reporting,scale=this.viscoelasticScale,C=this.veC,H=this.H,nb=this.veBranches.length,hist=this.veHist;
-    let linear=0;if(fint)fint.fill(0);
+    const scale=this.viscoelasticScale,C=this.veC,nb=this.veBranches.length,hist=this.veHist;
+    let linear=0,last=-1;if(fint)fint.fill(0);
     for(let e=0;e<this.tetCount;e++){
       if(!this.live(e))continue;
+      last=e;
       const o=9*e,pi=(nU1[t[4*e]]+nU1[t[4*e+1]]+nU1[t[4*e+2]]+nU1[t[4*e+3]])/4;
       if(model==='linear'){for(let q=0;q<9;q++)P[q]=eP[o+q];P[0]+=pi;P[4]+=pi;P[8]+=pi;}
       else for(let q=0;q<9;q++)P[q]=eP[o+q]+pi*eG[o+q];
@@ -908,17 +968,84 @@ export class SolidBody {
       if(lin){const l=16*e;if(model==='green-lagrange')lin[l+15]=pi;else if(model==='corotational')lin[l+15]+=pi;else if(model==='neo-hookean')lin[l+12]=pi;}
       if(ve){
         if(reporting){for(let i=0;i<nb;i++){const h=9*(nb*e+i);for(let q=0;q<9;q++)P[q]+=hist[h+q];}}
-        else{this.gradient(e,u);for(let q=0;q<9;q++){P[q]=scale*P[q]+C[o+q];linear+=V[e]*C[o+q]*H[q];}}
+        else{for(let q=0;q<9;q++){P[q]=scale*P[q]+C[o+q];linear+=V[e]*C[o+q]*eH[o+q];}}
       }
       if(fint)this.scatter(e,fint);
     }
+    if(saveH&&last>=0)for(let q=0;q<9;q++)H[q]=eH[9*last+q];
     return ve&&!reporting?scale*energy+linear:energy;
   }
   /** Product with the tangent of elasticNodal: each element's own tangent (deviatoric law, plus pi_e dG_e) and d pi_e G_e, with
    * d pi_e the mean over the element's nodes of U''(theta_n) d theta_n. */
   private stiffnessNodal(model:SolidModel,lin:Float64Array,x:Float64Array,out:Float64Array,plastic:boolean):void {
     if(model==='green-lagrange'&&!this.creturn&&!this.veBranches.length)this.stiffnessNodalGreen(lin,x,out,plastic);
+    else if(model==='neo-hookean')this.stiffnessNodalNeoHookean(lin,x,out);
     else this.stiffnessNodalGeneral(model,lin,x,out,plastic);
+  }
+  /** Bit-exact specialization of `stiffnessNodal` for `neo-hookean`: keeps element gradients across both passes and computes
+   * B = k Fe^-1 dH and B Fe^-1 once instead of twice. */
+  private stiffnessNodalNeoHookean(lin:Float64Array,x:Float64Array,out:Float64Array):void {
+    const nW=this.nW,nD=this.nD,eD=this.eD,V=this.elementVolume,t=this.tets,g=this.grad,mu=this.mu,la=this.elemLambda;
+    const nodes=this.nodeCount,count=this.tetCount,erodes=this.plastic,eroded=this.eroded,own=this.model==='neo-hookean';
+    const U2=lin===this.linOld?this.nU2Old:this.nU2,K=this.bulkNodal,ve=this.veBranches.length>0&&!this.relaxed,vScale=this.viscoelasticScale;
+    if(this.eH.length!==9*count)this.eH=new Float64Array(9*count);
+    const eH=this.eH;
+    nW.fill(0);nD.fill(0);
+    for(let e=0;e<count;e++){
+      if(erodes&&eroded[e])continue;
+      const o=12*e,a=4*e;let h0=0,h1=0,h2=0,h3=0,h4=0,h5=0,h6=0,h7=0,h8=0;
+      for(let q=0;q<4;q++){
+        const n=3*t[a+q],gx=g[o+3*q],gy=g[o+3*q+1],gz=g[o+3*q+2],ux=x[n],uy=x[n+1],uz=x[n+2];
+        h0+=ux*gx;h1+=ux*gy;h2+=ux*gz;h3+=uy*gx;h4+=uy*gy;h5+=uy*gz;h6+=uz*gx;h7+=uz*gy;h8+=uz*gz;
+      }
+      const c=9*e;eH[c]=h0;eH[c+1]=h1;eH[c+2]=h2;eH[c+3]=h3;eH[c+4]=h4;eH[c+5]=h5;eH[c+6]=h6;eH[c+7]=h7;eH[c+8]=h8;
+      const l=16*e;
+      let s=0;
+      s+=lin[l]*h0;s+=lin[l+1]*h3;s+=lin[l+2]*h6;
+      s+=lin[l+3]*h1;s+=lin[l+4]*h4;s+=lin[l+5]*h7;
+      s+=lin[l+6]*h2;s+=lin[l+7]*h5;s+=lin[l+8]*h8;
+      const d=lin[l+10]*lin[l+11]*s;
+      eD[e]=d;const wq=V[e]/4;
+      for(let q=0;q<4;q++){const n=t[a+q];nW[n]+=wq;nD[n]+=wq*d;}
+    }
+    for(let n=0;n<nodes;n++)nD[n]=nW[n]>0?(own?U2[n]:K)*nD[n]/nW[n]:0;
+    out.fill(0);let last=count-1;while(last>=0&&erodes&&eroded[last])last--;
+    for(let e=0;e<count;e++){
+      if(erodes&&eroded[e])continue;
+      const c=9*e,l=16*e,a=4*e;
+      const h0=eH[c],h1=eH[c+1],h2=eH[c+2],h3=eH[c+3],h4=eH[c+4],h5=eH[c+5],h6=eH[c+6],h7=eH[c+7],h8=eH[c+8];
+      const r0=lin[l],r1=lin[l+1],r2=lin[l+2],r3=lin[l+3],r4=lin[l+4],r5=lin[l+5],r6=lin[l+6],r7=lin[l+7],r8=lin[l+8];
+      const k=lin[l+10],J=lin[l+11],pi=lin[l+12],cv=mu-la*lin[l+9];
+      const b0=k*(r0*h0+r1*h3+r2*h6),b1=k*(r0*h1+r1*h4+r2*h7),b2=k*(r0*h2+r1*h5+r2*h8);
+      const b3=k*(r3*h0+r4*h3+r5*h6),b4=k*(r3*h1+r4*h4+r5*h7),b5=k*(r3*h2+r4*h5+r5*h8);
+      const b6=k*(r6*h0+r7*h3+r8*h6),b7=k*(r6*h1+r7*h4+r8*h7),b8=k*(r6*h2+r7*h5+r8*h8);
+      const trB=b0+b4+b8,trL=la*trB,muk=mu*k;
+      const dpi=(nD[t[a]]+nD[t[a+1]]+nD[t[a+2]]+nD[t[a+3]])/4,av=pi*k*J,bv=dpi*k*J;
+      const bf00=b0*r0+b1*r3+b2*r6,bf01=b3*r0+b4*r3+b5*r6,bf02=b6*r0+b7*r3+b8*r6;
+      const bf10=b0*r1+b1*r4+b2*r7,bf11=b3*r1+b4*r4+b5*r7,bf12=b6*r1+b7*r4+b8*r7;
+      const bf20=b0*r2+b1*r5+b2*r8,bf21=b3*r2+b4*r5+b5*r8,bf22=b6*r2+b7*r5+b8*r8;
+      let p0=k*(muk*h0+trL*r0+cv*bf00)+(av*(trB*r0-bf00)+bv*r0);
+      let p1=k*(muk*h1+trL*r3+cv*bf01)+(av*(trB*r3-bf01)+bv*r3);
+      let p2=k*(muk*h2+trL*r6+cv*bf02)+(av*(trB*r6-bf02)+bv*r6);
+      let p3=k*(muk*h3+trL*r1+cv*bf10)+(av*(trB*r1-bf10)+bv*r1);
+      let p4=k*(muk*h4+trL*r4+cv*bf11)+(av*(trB*r4-bf11)+bv*r4);
+      let p5=k*(muk*h5+trL*r7+cv*bf12)+(av*(trB*r7-bf12)+bv*r7);
+      let p6=k*(muk*h6+trL*r2+cv*bf20)+(av*(trB*r2-bf20)+bv*r2);
+      let p7=k*(muk*h7+trL*r5+cv*bf21)+(av*(trB*r5-bf21)+bv*r5);
+      let p8=k*(muk*h8+trL*r8+cv*bf22)+(av*(trB*r8-bf22)+bv*r8);
+      if(ve){p0*=vScale;p1*=vScale;p2*=vScale;p3*=vScale;p4*=vScale;p5*=vScale;p6*=vScale;p7*=vScale;p8*=vScale;}
+      const Ve=V[e],og=12*e;
+      for(let q=0;q<4;q++){
+        const n=3*t[a+q],gx=Ve*g[og+3*q],gy=Ve*g[og+3*q+1],gz=Ve*g[og+3*q+2];
+        out[n]+=p0*gx+p1*gy+p2*gz;out[n+1]+=p3*gx+p4*gy+p5*gz;out[n+2]+=p6*gx+p7*gy+p8*gz;
+      }
+      if(e===last){
+        const H=this.H,F=this.F,B=this.B,P=this.P;
+        H[0]=h0;H[1]=h1;H[2]=h2;H[3]=h3;H[4]=h4;H[5]=h5;H[6]=h6;H[7]=h7;H[8]=h8;
+        F[0]=B[0]=b0;F[1]=B[1]=b1;F[2]=B[2]=b2;F[3]=B[3]=b3;F[4]=B[4]=b4;F[5]=B[5]=b5;F[6]=B[6]=b6;F[7]=B[7]=b7;F[8]=B[8]=b8;
+        P[0]=p0;P[1]=p1;P[2]=p2;P[3]=p3;P[4]=p4;P[5]=p5;P[6]=p6;P[7]=p7;P[8]=p8;
+      }
+    }
   }
   private stiffnessNodalGeneral(model:SolidModel,lin:Float64Array,x:Float64Array,out:Float64Array,plastic:boolean):void {
     const nW=this.nW,nD=this.nD,eD=this.eD,V=this.elementVolume,t=this.tets,H=this.H,P=this.P,own=model===this.model;
@@ -1111,9 +1238,25 @@ export class SolidBody {
       }
       if(bars)for(const m of bars[a])visit(m);
     });
+    const tetSlots=this.tetSlots=new Int32Array(16*this.tetCount).fill(-1);
+    for(let e=0;e<this.tetCount;e++){
+      for(let qa=0;qa<4;qa++)for(let qb=0;qb<4;qb++){
+        const na=t[4*e+qa],nb=t[4*e+qb];
+        if(na<nb)tetSlots[16*e+4*qa+qb]=L.locatePair(na,nb);
+      }
+    }
+    if(wide){
+      let total=0;for(let n=0;n<N;n++){const d=ringStart[n+1]-ringStart[n];total+=(d*(d+1))>>1;}
+      const ringSlots=this.ringSlots=new Int32Array(total);let idx=0;
+      for(let n=0;n<N;n++){
+        const r0=ringStart[n],r1=ringStart[n+1];
+        for(let a=r0;a<r1;a++)for(let b=a;b<r1;b++)ringSlots[idx++]=a===b?-1:L.locatePair(ringNodes[a],ringNodes[b]);
+      }
+    }
     this.adoptFactor(L);
     return L;
   }
+  private tetSlots=new Int32Array(0);private ringSlots=new Int32Array(0);
   /** A restored body brings the factor's numbers in ldlValues / ldlD: copy them into the factorization (or drop the factor when
    * they do not fit it), then share its arrays again. */
   private adoptFactor(L:SparseLDL):void {
@@ -1143,36 +1286,114 @@ export class SolidBody {
   /** Assembles kScale K + mScale M into the sparse matrix (unfactored), K the tangent of `lin`, exactly. */
   private assemble(kScale:number,mScale:number,lin:Float64Array,plastic:boolean):SparseLDL {
     const L=this.ensureLdl(),K=this.keScratch,M=this.B,H=this.H,P=this.P,g=this.grad,V=this.elementVolume,t=this.tets,model=this.model;
-    const ve=this.veBranches.length>0&&!this.relaxed?this.viscoelasticScale:1;
+    const ve=this.veBranches.length>0&&!this.relaxed?this.viscoelasticScale:1,tetSlots=this.tetSlots;
     L.begin(this.fixed);
+    const concreteFast=this.avg===0&&model==='green-lagrange'&&plastic&&this.creturn!==null&&ve===1;
+    const nhFast=model==='neo-hookean';
+    const cdirty=this.cdirty,ctan=this.ctan,mu=this.mu,la=this.elemLambda;
+    let lastLive=-1;
     for(let e=0;e<this.tetCount;e++){
       if(!this.live(e))continue;
+      lastLive=e;
       const o=12*e,scale=kScale*V[e];
-      for(let c=0;c<12;c++){
-        const qc=(c-c%3)/3,i=c%3;H.fill(0);H[3*i]=g[o+3*qc];H[3*i+1]=g[o+3*qc+1];H[3*i+2]=g[o+3*qc+2];
-        if(this.avg===0)this.tangent(e,model,lin,plastic);
-        else{
-          // The element's own part of the averaged nodal pressure tangent (pi_e dG_e); d pi_e G_e is assembled per node below.
-          this.tangentElastic(e,model,lin,plastic);this.addVolumeTangent(e,model,lin,0);
-          if(ve!==1)for(let q=0;q<9;q++)P[q]*=ve;
+      if(concreteFast){
+        if(cdirty[e])this.concreteTangentForm(e);
+        const l=16*e,s=21*e;
+        const f0=lin[l],f1=lin[l+1],f2=lin[l+2],f3=lin[l+3],f4=lin[l+4],f5=lin[l+5],f6=lin[l+6],f7=lin[l+7],f8=lin[l+8];
+        const sxx=lin[l+9],syy=lin[l+10],szz=lin[l+11],syz=lin[l+12],sxz=lin[l+13],sxy=lin[l+14];
+        const c00=ctan[s],c01=ctan[s+1],c02=ctan[s+2],c03=ctan[s+3],c04=ctan[s+4],c05=ctan[s+5];
+        const c11=ctan[s+6],c12=ctan[s+7],c13=ctan[s+8],c14=ctan[s+9],c15=ctan[s+10];
+        const c22=ctan[s+11],c23=ctan[s+12],c24=ctan[s+13],c25=ctan[s+14];
+        const c33=ctan[s+15],c34=ctan[s+16],c35=ctan[s+17],c44=ctan[s+18],c45=ctan[s+19],c55=ctan[s+20];
+        for(let qc=0;qc<4;qc++){
+          const gx0=g[o+3*qc],gy0=g[o+3*qc+1],gz0=g[o+3*qc+2];
+          const sx0=gx0*sxx+gy0*sxy+gz0*sxz,sx1=gx0*sxy+gy0*syy+gz0*syz,sx2=gx0*sxz+gy0*syz+gz0*szz;
+          for(let i=0;i<3;i++){
+            const c=3*qc+i,fa=lin[l+3*i],fb=lin[l+3*i+1],fc=lin[l+3*i+2];
+            const v0=fa*gx0,v1=fb*gy0,v2=fc*gz0,v3=fb*gz0+fc*gy0,v4=fa*gz0+fc*gx0,v5=fa*gy0+fb*gx0;
+            const t0=c00*v0+c01*v1+c02*v2+c03*v3+c04*v4+c05*v5;
+            const t1=c01*v0+c11*v1+c12*v2+c13*v3+c14*v4+c15*v5;
+            const t2=c02*v0+c12*v1+c22*v2+c23*v3+c24*v4+c25*v5;
+            const t3=c03*v0+c13*v1+c23*v2+c33*v3+c34*v4+c35*v5;
+            const t4=c04*v0+c14*v1+c24*v2+c34*v3+c44*v4+c45*v5;
+            const t5=c05*v0+c15*v1+c25*v2+c35*v3+c45*v4+c55*v5;
+            const p0=(i===0?sx0:0)+f0*t0+f1*t5+f2*t4,p1=(i===0?sx1:0)+f0*t5+f1*t1+f2*t3,p2=(i===0?sx2:0)+f0*t4+f1*t3+f2*t2;
+            const p3=(i===1?sx0:0)+f3*t0+f4*t5+f5*t4,p4=(i===1?sx1:0)+f3*t5+f4*t1+f5*t3,p5=(i===1?sx2:0)+f3*t4+f4*t3+f5*t2;
+            const p6=(i===2?sx0:0)+f6*t0+f7*t5+f8*t4,p7=(i===2?sx1:0)+f6*t5+f7*t1+f8*t3,p8=(i===2?sx2:0)+f6*t4+f7*t3+f8*t2;
+            for(let q=0;q<4;q++){
+              const gx=g[o+3*q],gy=g[o+3*q+1],gz=g[o+3*q+2],r=36*q+c;
+              K[r]=scale*(p0*gx+p1*gy+p2*gz);K[r+12]=scale*(p3*gx+p4*gy+p5*gz);K[r+24]=scale*(p6*gx+p7*gy+p8*gz);
+            }
+          }
         }
-        for(let q=0;q<4;q++){const gx=g[o+3*q],gy=g[o+3*q+1],gz=g[o+3*q+2];for(let k=0;k<3;k++)K[12*(3*q+k)+c]=scale*(P[3*k]*gx+P[3*k+1]*gy+P[3*k+2]*gz);}
+      }else if(nhFast){
+        const l=16*e,r0=lin[l],r1=lin[l+1],r2=lin[l+2],r3=lin[l+3],r4=lin[l+4],r5=lin[l+5],r6=lin[l+6],r7=lin[l+7],r8=lin[l+8];
+        const k=lin[l+10],cv=mu-la*lin[l+9],muk=mu*k,av=this.avg?lin[l+12]*k*lin[l+11]:0;
+        for(let qc=0;qc<4;qc++){
+          const gx0=g[o+3*qc],gy0=g[o+3*qc+1],gz0=g[o+3*qc+2];
+          for(let i=0;i<3;i++){
+            const c=3*qc+i,ri0=lin[l+i],ri1=lin[l+3+i],ri2=lin[l+6+i];
+            const b0=k*(ri0*gx0),b1=k*(ri0*gy0),b2=k*(ri0*gz0);
+            const b3=k*(ri1*gx0),b4=k*(ri1*gy0),b5=k*(ri1*gz0);
+            const b6=k*(ri2*gx0),b7=k*(ri2*gy0),b8=k*(ri2*gz0);
+            const trB=b0+b4+b8,trL=la*trB;
+            const c00=b0*r0+b1*r3+b2*r6,c01=b3*r0+b4*r3+b5*r6,c02=b6*r0+b7*r3+b8*r6;
+            const c10=b0*r1+b1*r4+b2*r7,c11=b3*r1+b4*r4+b5*r7,c12=b6*r1+b7*r4+b8*r7;
+            const c20=b0*r2+b1*r5+b2*r8,c21=b3*r2+b4*r5+b5*r8,c22=b6*r2+b7*r5+b8*r8;
+            let p0=k*(muk*(i===0?gx0:0)+trL*r0+cv*c00)+av*(trB*r0-c00);
+            let p1=k*(muk*(i===0?gy0:0)+trL*r3+cv*c01)+av*(trB*r3-c01);
+            let p2=k*(muk*(i===0?gz0:0)+trL*r6+cv*c02)+av*(trB*r6-c02);
+            let p3=k*(muk*(i===1?gx0:0)+trL*r1+cv*c10)+av*(trB*r1-c10);
+            let p4=k*(muk*(i===1?gy0:0)+trL*r4+cv*c11)+av*(trB*r4-c11);
+            let p5=k*(muk*(i===1?gz0:0)+trL*r7+cv*c12)+av*(trB*r7-c12);
+            let p6=k*(muk*(i===2?gx0:0)+trL*r2+cv*c20)+av*(trB*r2-c20);
+            let p7=k*(muk*(i===2?gy0:0)+trL*r5+cv*c21)+av*(trB*r5-c21);
+            let p8=k*(muk*(i===2?gz0:0)+trL*r8+cv*c22)+av*(trB*r8-c22);
+            if(ve!==1){p0*=ve;p1*=ve;p2*=ve;p3*=ve;p4*=ve;p5*=ve;p6*=ve;p7*=ve;p8*=ve;}
+            for(let q=0;q<4;q++){
+              const gx=g[o+3*q],gy=g[o+3*q+1],gz=g[o+3*q+2],r=36*q+c;
+              K[r]=scale*(p0*gx+p1*gy+p2*gz);K[r+12]=scale*(p3*gx+p4*gy+p5*gz);K[r+24]=scale*(p6*gx+p7*gy+p8*gz);
+            }
+          }
+        }
+      }else{
+        for(let c=0;c<12;c++){
+          const qc=(c-c%3)/3,i=c%3;H.fill(0);H[3*i]=g[o+3*qc];H[3*i+1]=g[o+3*qc+1];H[3*i+2]=g[o+3*qc+2];
+          if(this.avg===0)this.tangent(e,model,lin,plastic);
+          else{
+            // The element's own part of the averaged nodal pressure tangent (pi_e dG_e); d pi_e G_e is assembled per node below.
+            this.tangentElastic(e,model,lin,plastic);this.addVolumeTangent(e,model,lin,0);
+            if(ve!==1)for(let q=0;q<9;q++)P[q]*=ve;
+          }
+          for(let q=0;q<4;q++){const gx=g[o+3*q],gy=g[o+3*q+1],gz=g[o+3*q+2];for(let k=0;k<3;k++)K[12*(3*q+k)+c]=scale*(P[3*k]*gx+P[3*k+1]*gy+P[3*k+2]*gz);}
+        }
       }
+      const sOff=16*e;
       for(let qa=0;qa<4;qa++)for(let qb=0;qb<4;qb++){
         const na=t[4*e+qa],nb=t[4*e+qb];if(na>nb)continue;
-        for(let p=0;p<3;p++)for(let r=0;r<3;r++)M[3*p+r]=K[12*(3*qa+p)+3*qb+r];
-        L.addBlock(na,nb,M);
+        const r0=12*(3*qa)+3*qb;
+        M[0]=K[r0];M[1]=K[r0+1];M[2]=K[r0+2];
+        M[3]=K[r0+12];M[4]=K[r0+13];M[5]=K[r0+14];
+        M[6]=K[r0+24];M[7]=K[r0+25];M[8]=K[r0+26];
+        L.addBlockAt(na,nb,tetSlots[sOff+4*qa+qb],M);
       }
+    }
+    if((concreteFast||nhFast)&&lastLive>=0){
+      const o=12*lastLive;H.fill(0);H[6]=g[o+9];H[7]=g[o+10];H[8]=g[o+11];
+      if(this.avg===0)this.tangent(lastLive,model,lin,plastic);
+      else{this.tangentElastic(lastLive,model,lin,plastic);this.addVolumeTangent(lastLive,model,lin,0);if(ve!==1)for(let q=0;q<9;q++)P[q]*=ve;}
     }
     if(plastic&&this.rebar)this.rebar.assembleTangent(model==='linear',kScale,(a,b,B)=>L.addBlock(a,b,B));
     if(mScale>0)for(let n=0;n<this.nodeCount;n++)L.addDiagonal(n,mScale*this.nodalMass[n]);
     if(this.avg){
       // sum_n (U''_n / W_n) v_n v_n^T, v_n = sum over the elements e around n of (V_e / 4) d theta_e / d u.
-      const nW=this.nW,mark=this.mark,v=this.ringVector,rs=this.ringStart,rn=this.ringNodes,es=this.nodeElementStart,el=this.nodeElements,G=this.G9,nh=model==='neo-hookean';
+      const nW=this.nW,mark=this.mark,v=this.ringVector,rs=this.ringStart,rn=this.ringNodes,es=this.nodeElementStart,el=this.nodeElements,G=this.G9,nh=model==='neo-hookean',ringSlots=this.ringSlots;
+      let slotIdx=0;
       for(let n=0;n<this.nodeCount;n++){
-        if(!(nW[n]>0))continue;
-        const r0=rs[n],r1=rs[n+1];for(let k=r0;k<r1;k++)mark[rn[k]]=k-r0;
-        v.fill(0,0,3*(r1-r0));
+        const r0=rs[n],r1=rs[n+1],d=r1-r0;
+        if(!(nW[n]>0)){slotIdx+=(d*(d+1))>>1;continue;}
+        for(let k=r0;k<r1;k++)mark[rn[k]]=k-r0;
+        v.fill(0,0,3*d);
         for(let k=es[n];k<es[n+1];k++){
           const e=el[k];if(!this.live(e))continue;
           const l=16*e,o=12*e,wq=V[e]/4;
@@ -1185,10 +1406,15 @@ export class SolidBody {
           }
         }
         const c=kScale*ve*(nh?this.nU2[n]:this.bulkNodal)/nW[n];
-        for(let a=r0;a<r1;a++)for(let b=a;b<r1;b++){
-          const ia=3*(a-r0),ib=3*(b-r0);
-          for(let p=0;p<3;p++)for(let r=0;r<3;r++)M[3*p+r]=c*v[ia+p]*v[ib+r];
-          L.addBlock(rn[a],rn[b],M);
+        for(let a=r0;a<r1;a++){
+          const ia=3*(a-r0),va0=c*v[ia],va1=c*v[ia+1],va2=c*v[ia+2],na=rn[a];
+          for(let b=a;b<r1;b++){
+            const ib=3*(b-r0),vb0=v[ib],vb1=v[ib+1],vb2=v[ib+2];
+            M[0]=va0*vb0;M[1]=va0*vb1;M[2]=va0*vb2;
+            M[3]=va1*vb0;M[4]=va1*vb1;M[5]=va1*vb2;
+            M[6]=va2*vb0;M[7]=va2*vb1;M[8]=va2*vb2;
+            L.addBlockAt(na,rn[b],ringSlots[slotIdx++],M);
+          }
         }
         for(let k=r0;k<r1;k++)mark[rn[k]]=-1;
       }

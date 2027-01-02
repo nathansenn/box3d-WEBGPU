@@ -20,7 +20,8 @@ after(() => rmSync(temporary, { recursive: true, force: true }));
 function compile(sourceRoot, output) {
   execFileSync(process.execPath, [
     compiler, '--target', 'ES2022', '--module', 'CommonJS',
-    '--moduleResolution', 'Node', '--strict', '--skipLibCheck',
+    '--moduleResolution', 'Node', '--rewriteRelativeImportExtensions',
+    '--strict', '--skipLibCheck',
     '--lib', 'ES2022,DOM,DOM.Iterable', '--rootDir', sourceRoot,
     '--outDir', output, join(sourceRoot, 'src/soft/simulations.ts'),
   ], { cwd: root, stdio: 'pipe' });

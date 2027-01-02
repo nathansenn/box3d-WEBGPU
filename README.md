@@ -65,7 +65,7 @@ An invalid file or link is reported in the panel with the validator's list of pr
 - Reflective architectural glass plus progressive concrete fracture, physical spall, and exposed reinforcement dressing.
 - 800 searchable scenes across 16 simulation families.
 - 68 directed cinematic demonstrations: 34 established heroes plus 34 recipe-driven material programs.
-- Exactly ten new metal, ten new glass, ten new concrete, and one combined proving-ground sequence.
+- Thirteen metal, ten glass, ten concrete, and one combined proving-ground sequence.
 - Ten starred signature scenes remain the curated cross-domain set.
 - Exactly 100 numbered, runtime-validated AAA stage improvements—ten for every signature scene.
 - Deterministic replay hashes, runtime telemetry, and in-app state tests.
@@ -266,17 +266,17 @@ The application degrades by capability instead of refusing to start:
 - Reinforced concrete uses an oriented damage-aware cover skin; local cohesive failure opens shallow fissures, ejects graded concrete/mineral fragments onto the catch tray, and reveals only the stronger ductile reinforcement members that continue carrying load.
 - Soda-lime glass is a framed vertical pane with a dedicated blended Fresnel material, center-punch crack nucleation, deterministic radial branches, disappearing fine tiles, and retained transparent tumbling shards.
 
-#### Thirty-one recipe-driven material programs
+#### Thirty-four recipe-driven material programs
 
 The new material registry is deliberately separate from the stable 800-scene/native-ID catalog. Each recipe derives a runtime `ScenePreset` from a proven base scene, then supplies its own material profile, specimen dimensions, orientation, support boundary, load pattern and footprint, strike origin, fixture style, crack style, load schedule, camera, stress, and duration. This preserves native staging and the historical 50-scene/100-case material contracts while making each directed test mechanically and visually distinct.
 
-| Domain | Ten new programs | Primary variation |
+| Domain | Recipe programs | Primary variation |
 |---|---|---|
-| **Metal** | Square-Punch Steel Forming; Aluminum Hailstorm Panel; Copper Deep-Draw Dome; Automotive Door-Skin Oblique Dent; Press-Brake V-Bend; Four-Point Bumper Beam; Cantilever Bracket Overbend; Tension-Field Shear Panel; Notched Low-Cycle Fatigue; Blast-Bulge Armor Plate | perimeter/simple-span/cantilever/four-corner support, center/offset/dual/line/torsion/pulse demand, ductile springback and permanent set |
-| **Glass** | Annealed Pendulum Impact; Tempered Safety-Glass Punch; Laminated Windshield Stone Strike; Edge-Chip Runaway Crack; Four-Bolt Point-Supported Facade; Curtain-Wall Wind Failure; Ballistic Off-Center Penetration; Blast Overpressure Release; Hailstone Multi-Hit Pattern; Thermal Corner Fracture | annealed/tempered/retained breakup presentation, edge and corner flaws, dense/radial/diagonal propagation, transparent shard behavior |
-| **Concrete** | RC Three-Point Beam; RC Four-Point Constant-Moment Beam; Flat-Slab Punching Shear; One-Way Slab Drop Weight; Bridge-Deck Wheel Patch; Cantilever Corbel Shear; Highway Barrier Impact Strip; Blast-Wall Back-Face Spall; Anchor Pull-Out Cone; Cyclic Deck Fatigue Strip | one- and two-way support, flexure/shear/punching/pull-out/impact/fatigue demand, cover loss, aggregate, dust, and surviving reinforcement |
+| **Metal (13)** | Square-Punch Steel Forming; Aluminum Hailstorm Panel; Copper Deep-Draw Dome; Automotive Door-Skin Oblique Dent; Press-Brake V-Bend; Four-Point Bumper Beam; Cantilever Bracket Overbend; Tension-Field Shear Panel; Notched Low-Cycle Fatigue; Blast-Bulge Armor Plate; Springback Fold; Thick Plate Dent; Notch Tear | perimeter/simple-span/cantilever/four-corner support, center/offset/dual/line/torsion/pulse demand, ductile springback and permanent set |
+| **Glass (10)** | Annealed Pendulum Impact; Tempered Safety-Glass Punch; Laminated Windshield Stone Strike; Edge-Chip Runaway Crack; Four-Bolt Point-Supported Facade; Curtain-Wall Wind Failure; Ballistic Off-Center Penetration; Blast Overpressure Release; Hailstone Multi-Hit Pattern; Thermal Corner Fracture | annealed/tempered/retained breakup presentation, edge and corner flaws, dense/radial/diagonal propagation, transparent shard behavior |
+| **Concrete (10)** | RC Three-Point Beam; RC Four-Point Constant-Moment Beam; Flat-Slab Punching Shear; One-Way Slab Drop Weight; Bridge-Deck Wheel Patch; Cantilever Corbel Shear; Highway Barrier Impact Strip; Blast-Wall Back-Face Spall; Anchor Pull-Out Cone; Cyclic Deck Fatigue Strip | one- and two-way support, flexure/shear/punching/pull-out/impact/fatigue demand, cover loss, aggregate, dust, and surviving reinforcement |
 
-The 31st program, **Apex Materials Proving Ground**, runs three independent deterministic rigs in one high-bay scene: a galvanized forming cell at stage left, a backlit glass impact tunnel at center, and a reinforced-concrete reaction frame at stage right. Its director addresses metal, glass, concrete, or all three explicitly, merges their finite presentation streams within a fixed instance budget, and reports combined telemetry without pretending that one material model drives another.
+The 34th program, **Apex Materials Proving Ground**, runs three independent deterministic rigs in one high-bay scene: a galvanized forming cell at stage left, a backlit glass impact tunnel at center, and a reinforced-concrete reaction frame at stage right. Its director addresses metal, glass, concrete, or all three explicitly, merges their finite presentation streams within a fixed instance budget, and reports combined telemetry without pretending that one material model drives another.
 
 #### Titan Metal Bend & Dent
 
@@ -356,7 +356,7 @@ The catalog is generated deterministically:
 | Interactive water | 50 | ripple basins, flumes, storms, wakes, fountains, reservoirs, vortices |
 | Material bending and fracture | 50 | steel yielding, timber splitting, concrete cracking, glass fracture, elastomer flexure, composite failure |
 
-Sixty-five hero demonstrations layer authored cameras, timed impacts, slow motion, effects, telemetry locks, and final inspection beats over selected scenes. The original 34 remain intact, including **Steel Yield-to-Rupture**, **Titan Metal Bend & Dent**, **Concrete Spall & Rebar Exposure**, and **Glass Catastrophic Fracture**. The material registry contributes 30 focused tests plus **Apex Materials Proving Ground**; these are derived presentations rather than 31 new native scene IDs. Ten starred signature scenes still receive the separate v1.15–v1.19 material/environment production pass. Press `T` to start the Maximum AAA Tour.
+Sixty-eight hero demonstrations layer authored cameras, timed impacts, slow motion, effects, telemetry locks, and final inspection beats over selected scenes. The original 34 remain intact, including **Steel Yield-to-Rupture**, **Titan Metal Bend & Dent**, **Concrete Spall & Rebar Exposure**, and **Glass Catastrophic Fracture**. The material registry contributes 33 focused tests plus **Apex Materials Proving Ground**; these are derived presentations rather than 34 new native scene IDs. Ten starred signature scenes still receive the separate v1.15–v1.19 material/environment production pass. Press `T` to start the Maximum AAA Tour.
 
 See [AAA_SHOWCASE.md](docs/AAA_SHOWCASE.md) for the complete hero list and [DEMO_GUIDE.md](docs/DEMO_GUIDE.md) for the recommended presentation flow.
 
@@ -524,7 +524,7 @@ The v1.20 gate covers:
 - Clean dependency installation and zero moderate-or-higher npm vulnerabilities.
 - Strict TypeScript and 31 deterministic unit suites.
 - The exact 100-item AAA registry, unique IDs and ordinals, ten-per-signature ownership, finite transforms/colors, positive scales, and backend-neutral effect-stream staging.
-- 800 scene constructors, 65 hero definitions, 31 unique material-demo recipes, and ten unchanged signature-scene contracts.
+- 800 scene constructors, 68 hero definitions, 34 unique material-demo recipes, and ten unchanged signature-scene contracts.
 - JavaScript, SIMD-WASM, and scalar-WASM soft-system soaks.
 - 200 cloth/rope/water/material scenes, 4,800 stable-catalog frames, 744 derived-material frames, and 3,000 replay frames per soft backend.
 - Ten normalized material presets, all 50 fracture scenes, deterministic load/release/cycle/strike schedules, springback and residual-set contracts, localized concrete spall/rebar persistence, radial glass fracture/shard retention, monotonic damage/break state, and bounded finite topology.
@@ -534,7 +534,7 @@ The v1.20 gate covers:
 - Eleven WGSL modules and the real renderer runtime through Dawn with zero uncaptured WebGPU errors.
 - KTX2 ASTC/RGBA8 Poliigon atlas upload paths plus BC4/R8 noise paths.
 - Production and GitHub Pages builds.
-- Retained v1.19 live-browser sweep evidence covering 800 scenes and the then-current 34 heroes; the 31 new material programs have deterministic state/Dawn coverage but require a new visible-browser capture before a corresponding live-pixel claim is made.
+- Retained v1.19 live-browser sweep evidence covering 800 scenes and the then-current 34 heroes; the 34 material programs have deterministic state/Dawn coverage but require a new visible-browser capture before a corresponding live-pixel claim is made.
 - Current v1.19 pixel-level inspection remains a separate manual acceptance gate; automated state, Dawn submission, and native execution do not substitute for it.
 
 Safe Apple GPU renderer/KTX2 smoke gate:
@@ -604,15 +604,15 @@ npm run build:pages
 
 Both commands write to `dist/`. Deploy the complete directory so the hashed JavaScript chunks, Box3D WASM, SIMD/scalar soft kernels, and KTX2 textures remain beside the generated HTML. Serve `.wasm` as `application/wasm` and `.ktx2` as `image/ktx2`. WebGPU still requires HTTPS outside localhost.
 
-The checked-in Pages workflow runs the current validation gates before publishing. Repository publishing and existing-repo update helpers live in `scripts/publish-github.sh` and `scripts/push-existing-box3d-webgpu.sh`; review their target owner/repository settings before running either script.
+The checked-in Pages workflow deploys after a successful `CI` run on `main` (the validation gates live in `.github/workflows/ci.yml`). Repository publishing and existing-repo update helpers live in `scripts/publish-github.sh` and `scripts/push-existing-box3d-webgpu.sh`; review their target owner/repository settings before running either script.
 
 ## Project map
 
 ```text
 src/main.ts                     application loop, UI, fixed-step coordination
 src/scenes.ts                   deterministic 800-scene catalog
-src/showcases.ts                65 cinematic hero timelines and ten-scene signature set
-src/material-demos.ts           30 focused material recipes plus the Apex combined program
+src/showcases.ts                68 cinematic hero timelines and ten-scene signature set
+src/material-demos.ts           33 focused material recipes plus the Apex combined program
 src/physics/wasm.ts             native Box3D WebAssembly wrapper
 src/physics/fallback.ts         deterministic rigid preview backend
 src/soft/simulations.ts         cloth, rope, water, material coordination, frame contracts

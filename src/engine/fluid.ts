@@ -247,7 +247,7 @@ export function fluidShapeVolume(s:FluidShape):number {
 /** What an exact checkpoint of a Fluid holds: every field (velocities, pressure, obstacles and their motion, the
  * pressure solver's warm start, ledgers and statistics). */
 /** The pressure preconditioner is configuration, not state (and checkpoints keep the bytes of a solver without it). */
-const FLUID_FIELDS:FieldOptions={label:'Fluid',skip:['pressureSolver','multigrid']};
+const FLUID_FIELDS:FieldOptions={label:'Fluid',skip:['pressureSolver','multigrid','nbrMask','highMask']};
 /** What an exact checkpoint of a FluidCoupling holds: the fluid and the coupled bodies' records. */
 const FLUID_COUPLING_FIELDS:FieldOptions={label:'FluidCoupling',skip:['world','byBody'],nested:{fluid:holder,list:eachElement({label:'FluidCoupling body'})}};
 
@@ -284,7 +284,7 @@ export class Fluid {
   private readonly fixedFaces:Int32Array[]=[];private readonly fixedValues:Float64Array[]=[];
   private readonly ghostDst:Int32Array[]=[];private readonly ghostSrc:Int32Array[]=[];private readonly ghostA:Float64Array[]=[];private readonly ghostB:Float64Array[]=[];
   private readonly gradFace:Int32Array[]=[];private readonly gradLow:Int32Array[]=[];private readonly gradHigh:Int32Array[]=[];private readonly gradWL:Float64Array[]=[];private readonly gradWH:Float64Array[]=[];
-  private readonly cellPad:Int32Array;private readonly nbr:Int32Array;private readonly diag:Float64Array;private readonly plus:Uint8Array;private readonly lowMask:Uint8Array;private readonly precon:Float64Array;
+  private readonly cellPad:Int32Array;private readonly nbr:Int32Array;private readonly diag:Float64Array;private readonly plus:Uint8Array;private readonly lowMask:Uint8Array;private readonly highMask:Uint8Array;private readonly nbrMask:Uint8Array;private readonly precon:Float64Array;
   private readonly singular:boolean;private readonly activeAxes:number;
   private readonly adv:[Float64Array,Float64Array,Float64Array];private readonly advPrev:[Float64Array,Float64Array,Float64Array];private hasPrev=false;
   private readonly rhs:Float64Array;private readonly cr:Float64Array;private readonly cz:Float64Array;private readonly cd:Float64Array;private readonly cq:Float64Array;private readonly phi:Float64Array;
@@ -400,7 +400,7 @@ export class Fluid {
       this.ghostDst.push(Int32Array.from(gd));this.ghostSrc.push(Int32Array.from(gs));this.ghostA.push(Float64Array.from(ga));this.ghostB.push(Float64Array.from(gb));
     }
     // Cells: neighbours for the pressure operator (closed wall: -1, p = 0 outflow side: -2), MIC(0) couplings.
-    this.cellPad=new Int32Array(N);this.nbr=new Int32Array(6*N);this.diag=new Float64Array(N);this.plus=new Uint8Array(3*N);this.lowMask=new Uint8Array(N);this.precon=new Float64Array(N);
+    this.cellPad=new Int32Array(N);this.nbr=new Int32Array(6*N);this.diag=new Float64Array(N);this.plus=new Uint8Array(3*N);this.lowMask=new Uint8Array(N);this.highMask=new Uint8Array(N);this.nbrMask=new Uint8Array(N);this.precon=new Float64Array(N);
     let dirichlet=false;
     for(let k=0,c=0;k<this.nz;k++)for(let j=0;j<this.ny;j++)for(let i=0;i<this.nx;i++,c++){
       this.cellPad[c]=id(i,j,k);
@@ -425,7 +425,18 @@ export class Fluid {
     this.pressureSolver=options.pressureSolver??pressureSolverDefault;
     if(this.pressureSolver!=='mic'&&this.pressureSolver!=='multigrid')fail("pressureSolver is 'mic' or 'multigrid'.");
     if(this.pressureSolver==='multigrid')this.multigrid=new PoissonMultigrid([this.nx,this.ny,this.nz],this.nbr,this.diag,this.singular);
-    for(let c=0;c<N;c++){const i=c%this.nx,j=Math.floor(c/this.nx)%this.ny,k=Math.floor(c/(this.nx*this.ny));this.lowMask[c]=(i>0&&this.plus[3*(c-1)]?1:0)|(j>0&&this.plus[3*(c-this.nx)+1]?2:0)|(k>0&&this.plus[3*(c-this.nx*this.ny)+2]?4:0);}
+    const sy=this.nx,sz=this.nx*this.ny;
+    for(let c=0;c<N;c++){
+      const i=c%this.nx,j=Math.floor(c/this.nx)%this.ny,k=Math.floor(c/sz);
+      this.lowMask[c]=(i>0&&this.plus[3*(c-1)]?1:0)|(j>0&&this.plus[3*(c-sy)+1]?2:0)|(k>0&&this.plus[3*(c-sz)+2]?4:0);
+      this.highMask[c]=(this.plus[3*c]?1:0)|(this.plus[3*c+1]?2:0)|(this.plus[3*c+2]?4:0);
+      const o=6*c,n0=this.nbr[o],n1=this.nbr[o+1],n2=this.nbr[o+2],n3=this.nbr[o+3],n4=this.nbr[o+4],n5=this.nbr[o+5];
+      if((n0<0||n0===c-1)&&(n1<0||n1===c+1)&&(n2<0||n2===c-sy)&&(n3<0||n3===c+sy)&&(n4<0||n4===c-sz)&&(n5<0||n5===c+sz)){
+        this.nbrMask[c]=(n0>=0?1:0)|(n1>=0?2:0)|(n2>=0?4:0)|(n3>=0?8:0)|(n4>=0?16:0)|(n5>=0?32:0);
+      }else{
+        this.nbrMask[c]=0x80;
+      }
+    }
     this.buildPreconditioner();
     // Gradient faces: unknown and outflow faces, with the cells on either side (or -1 for the p = 0 side of an outflow).
     for(let c=0;c<3;c++){
@@ -955,13 +966,26 @@ export class Fluid {
   }
   private maxSpeed():number {return Math.max(this.maxComponent(0),this.maxComponent(1),this.maxComponent(2));}
 
-  private applyA(x:Float64Array,out:Float64Array):void {
-    const nbr=this.nbr,diag=this.diag,N=this.cells;
+  private applyADot(x:Float64Array,out:Float64Array):number {
+    const nbr=this.nbr,mask=this.nbrMask,diag=this.diag,N=this.cells,sy=this.nx,sz=this.nx*this.ny;
+    let dAd=0;
     for(let c=0;c<N;c++){
+      const m=mask[c];
       let s=diag[c]*x[c];
-      for(let q=0;q<6;q++){const nb=nbr[6*c+q];if(nb>=0)s-=x[nb];}
-      out[c]=s;
+      if((m&0x80)===0){
+        if(m&1)s-=x[c-1];if(m&2)s-=x[c+1];
+        if(m&4)s-=x[c-sy];if(m&8)s-=x[c+sy];
+        if(m&16)s-=x[c-sz];if(m&32)s-=x[c+sz];
+      }else{
+        const o=6*c;
+        const n0=nbr[o],n1=nbr[o+1],n2=nbr[o+2],n3=nbr[o+3],n4=nbr[o+4],n5=nbr[o+5];
+        if(n0>=0)s-=x[n0];if(n1>=0)s-=x[n1];
+        if(n2>=0)s-=x[n2];if(n3>=0)s-=x[n3];
+        if(n4>=0)s-=x[n4];if(n5>=0)s-=x[n5];
+      }
+      out[c]=s;dAd+=x[c]*s;
     }
+    return dAd;
   }
   private buildPreconditioner():void {
     // MIC(0) with the usual tuning (0.97) and safety (0.25) constants; couplings across periodic seams are left out of the factor.
@@ -978,7 +1002,7 @@ export class Fluid {
     }
   }
   private applyPreconditioner(r:Float64Array,z:Float64Array):void {
-    const N=this.cells,low=this.lowMask,plus=this.plus,pre=this.precon,sy=this.nx,sz=this.nx*this.ny,qv=this.cq;
+    const N=this.cells,low=this.lowMask,high=this.highMask,pre=this.precon,sy=this.nx,sz=this.nx*this.ny,qv=this.cq;
     for(let c=0;c<N;c++){
       const m=low[c];let t=r[c];
       if(m&1)t+=pre[c-1]*qv[c-1];
@@ -987,17 +1011,17 @@ export class Fluid {
       qv[c]=t*pre[c];
     }
     for(let c=N-1;c>=0;c--){
-      let t=qv[c];const pc=pre[c];
-      if(plus[3*c])t+=pc*z[c+1];
-      if(plus[3*c+1])t+=pc*z[c+sy];
-      if(plus[3*c+2])t+=pc*z[c+sz];
+      const m=high[c],pc=pre[c];let t=qv[c];
+      if(m&1)t+=pc*z[c+1];
+      if(m&2)t+=pc*z[c+sy];
+      if(m&4)t+=pc*z[c+sz];
       z[c]=t*pc;
     }
   }
 
   /** Projection: solve A phi = -h^2 (rho / dt) div u, u -= (dt / rho) grad phi; with updatePressure, p += phi. */
   private projectVelocity(updatePressure:boolean):void {
-    const N=this.cells,rho=this.density,dt=this.dt,h=this.h,b=this.cr,phi=this.phi,r=this.cr,z=this.cz,d=this.cd,q=this.cq;
+    const N=this.cells,rho=this.density,dt=this.dt,h=this.h,b=this.cr,phi=this.phi,r=this.cr,z=this.cz,d=this.cd;
     const scale=-h*h*rho/dt;
     {const u=this.u,v=this.v,w=this.w,sy=this.stride[1],sz=this.stride[2],pad=this.cellPad,ih=1/h;
       for(let c=0;c<N;c++){const f=pad[c];b[c]=scale*(u[f+1]-u[f]+v[f+sy]-v[f]+w[f+sz]-w[f])*ih;}}
@@ -1014,11 +1038,10 @@ export class Fluid {
       let rz=0;for(let c=0;c<N;c++){d[c]=zbuf[c];rz+=r[c]*zbuf[c];}
       const Ad=this.wq;
       for(;it<this.maxIterations;it++){
-        this.applyA(d,Ad);
-        let dAd=0;for(let c=0;c<N;c++)dAd+=d[c]*Ad[c];
+        const dAd=this.applyADot(d,Ad);
         if(!(dAd>0))break;
         const alpha=rz/dAd;rmax=0;
-        for(let c=0;c<N;c++){phi[c]+=alpha*d[c];r[c]-=alpha*Ad[c];const m=Math.abs(r[c]);if(m>rmax)rmax=m;}
+        for(let c=0;c<N;c++){phi[c]+=alpha*d[c];const rc=r[c]-alpha*Ad[c];r[c]=rc;const m=rc<0?-rc:rc;if(m>rmax)rmax=m;}
         if(rmax<=tol){it++;break;}
         if(mg)mg.apply(r,zbuf);else this.applyPreconditioner(r,zbuf);
         let rzNew=0;for(let c=0;c<N;c++)rzNew+=r[c]*zbuf[c];
@@ -1450,32 +1473,53 @@ export class FreeSurfaceFluid {
 
   /** Particles to grid (APIC), then mark the liquid cells. */
   private toGrid():void {
-    const h=this.h,o=this.origin,X=this.positions,V=this.velocities,C=this.affine,comps=this.flat?2:3,flat=this.flat;
-    const inv=1/h,ox0=o[0],oy0=o[1],oz0=o[2],sx=[0,.5,.5],sy=[.5,0,.5],sz2=[.5,.5,0],tx=this.dims.map(d=>d[0]-2),ty=this.dims.map(d=>d[1]-2),tz=this.dims.map(d=>d[2]-2),NX=this.dims.map(d=>d[0]),NXY=this.dims.map(d=>d[0]*d[1]);
+    const h=this.h,o=this.origin,X=this.positions,V=this.velocities,C=this.affine,comps=this.flat?2:3,flat=this.flat,count=this.count;
+    const inv=1/h,ox0=o[0],oy0=o[1],oz0=o[2];
     for(let c=0;c<3;c++){this.vel[c].fill(0);this.weight[c].fill(0);}
     for(let c=0;c<comps;c++){
-      const [Nx,Ny]=this.dims[c],u=this.vel[c],W=this.weight[c],zs=flat?1:2,ox=c===0?0:.5,oy=c===1?0:.5,oz=c===2?0:.5,NxNy=Nx*Ny;
-      for(let pI=0;pI<this.count;pI++){
-        const x=X[3*pI],y=X[3*pI+1],z=X[3*pI+2];
-        let b0=0,b1=0,b2=0,f0=0,f1=0,f2=0;
-        {let q=(x-ox0)*inv-sx[c],i=Math.floor(q);if(i<0)i=0;else if(i>tx[c])i=tx[c];let f=q-i;b0=i;f0=f<0?0:f>1?1:f;
-        q=(y-oy0)*inv-sy[c];i=Math.floor(q);if(i<0)i=0;else if(i>ty[c])i=ty[c];f=q-i;b1=i;f1=f<0?0:f>1?1:f;
-        if(!flat){q=(z-oz0)*inv-sz2[c];i=Math.floor(q);if(i<0)i=0;else if(i>tz[c])i=tz[c];f=q-i;b2=i;f2=f<0?0:f>1?1:f;}}
-        const vc=V[3*pI+c],c0=C[9*pI+3*c],c1=C[9*pI+3*c+1],c2=flat?0:C[9*pI+3*c+2];
-        for(let dz=0;dz<zs;dz++){
-          const wz=flat?1:(dz?f2:1-f2),k=b2+dz,fz=flat?0:c2*(o[2]+(k+oz)*h-z);
-          for(let dy=0;dy<2;dy++){
-            const wy=wz*(dy?f1:1-f1),j=b1+dy,fy=c1*(o[1]+(j+oy)*h-y)+fz,row=Nx*j+NxNy*k;
-            for(let dx=0;dx<2;dx++){
-              const w=wy*(dx?f0:1-f0);
-              if(w===0)continue;
-              const i=b0+dx,id=i+row;
-              u[id]+=w*(vc+c0*(o[0]+(i+ox)*h-x)+fy);W[id]+=w;
-            }
-          }
+      const dims=this.dims[c],Nx=dims[0],Ny=dims[1],Nz=dims[2],tx=Nx-2,ty=Ny-2,tz=Nz-2,NxNy=Nx*Ny;
+      const u=this.vel[c],W=this.weight[c],ox=c===0?0:.5,oy=c===1?0:.5,oz=c===2?0:.5;
+      if(flat){
+        for(let pI=0;pI<count;pI++){
+          const p3=3*pI,x=X[p3],y=X[p3+1];
+          let q=(x-ox0)*inv-ox,b0=Math.floor(q);if(b0<0)b0=0;else if(b0>tx)b0=tx;let f0=q-b0;if(f0<0)f0=0;else if(f0>1)f0=1;
+          q=(y-oy0)*inv-oy;let b1=Math.floor(q);if(b1<0)b1=0;else if(b1>ty)b1=ty;let f1=q-b1;if(f1<0)f1=0;else if(f1>1)f1=1;
+          const vc=V[p3+c],cOff=9*pI+3*c,c0=C[cOff],c1=C[cOff+1];
+          const g0=1-f0,g1=1-f1,dx0=c0*(ox0+(b0+ox)*h-x),dx1=c0*(ox0+(b0+1+ox)*h-x);
+          const fy0=c1*(oy0+(b1+oy)*h-y),fy1=c1*(oy0+(b1+1+oy)*h-y);
+          const r0=b0+Nx*b1,r1=r0+Nx;
+          let w=g1*g0;if(w!==0){u[r0]+=w*(vc+dx0+fy0);W[r0]+=w;}
+          w=g1*f0;if(w!==0){u[r0+1]+=w*(vc+dx1+fy0);W[r0+1]+=w;}
+          w=f1*g0;if(w!==0){u[r1]+=w*(vc+dx0+fy1);W[r1]+=w;}
+          w=f1*f0;if(w!==0){u[r1+1]+=w*(vc+dx1+fy1);W[r1+1]+=w;}
+        }
+      }else{
+        for(let pI=0;pI<count;pI++){
+          const p3=3*pI,x=X[p3],y=X[p3+1],z=X[p3+2];
+          let q=(x-ox0)*inv-ox,b0=Math.floor(q);if(b0<0)b0=0;else if(b0>tx)b0=tx;let f0=q-b0;if(f0<0)f0=0;else if(f0>1)f0=1;
+          q=(y-oy0)*inv-oy;let b1=Math.floor(q);if(b1<0)b1=0;else if(b1>ty)b1=ty;let f1=q-b1;if(f1<0)f1=0;else if(f1>1)f1=1;
+          q=(z-oz0)*inv-oz;let b2=Math.floor(q);if(b2<0)b2=0;else if(b2>tz)b2=tz;let f2=q-b2;if(f2<0)f2=0;else if(f2>1)f2=1;
+          const vc=V[p3+c],cOff=9*pI+3*c,c0=C[cOff],c1=C[cOff+1],c2=C[cOff+2];
+          const g0=1-f0,g1=1-f1,g2=1-f2;
+          const dx0=c0*(ox0+(b0+ox)*h-x),dx1=c0*(ox0+(b0+1+ox)*h-x);
+          const dy0=c1*(oy0+(b1+oy)*h-y),dy1=c1*(oy0+(b1+1+oy)*h-y);
+          const fz0=c2*(oz0+(b2+oz)*h-z),fz1=c2*(oz0+(b2+1+oz)*h-z);
+          const r00=b0+Nx*b1+NxNy*b2,r10=r00+Nx,r01=r00+NxNy,r11=r10+NxNy;
+          let wy=g2*g1,fy=dy0+fz0,w=wy*g0;
+          if(w!==0){u[r00]+=w*(vc+dx0+fy);W[r00]+=w;}
+          w=wy*f0;if(w!==0){u[r00+1]+=w*(vc+dx1+fy);W[r00+1]+=w;}
+          wy=g2*f1;fy=dy1+fz0;w=wy*g0;
+          if(w!==0){u[r10]+=w*(vc+dx0+fy);W[r10]+=w;}
+          w=wy*f0;if(w!==0){u[r10+1]+=w*(vc+dx1+fy);W[r10+1]+=w;}
+          wy=f2*g1;fy=dy0+fz1;w=wy*g0;
+          if(w!==0){u[r01]+=w*(vc+dx0+fy);W[r01]+=w;}
+          w=wy*f0;if(w!==0){u[r01+1]+=w*(vc+dx1+fy);W[r01+1]+=w;}
+          wy=f2*f1;fy=dy1+fz1;w=wy*g0;
+          if(w!==0){u[r11]+=w*(vc+dx0+fy);W[r11]+=w;}
+          w=wy*f0;if(w!==0){u[r11+1]+=w*(vc+dx1+fy);W[r11+1]+=w;}
         }
       }
-      for(let id=0;id<u.length;id++)if(W[id]>0)u[id]/=W[id];
+      for(let id=0,len=u.length;id<len;id++)if(W[id]>0)u[id]/=W[id];
     }
     this.markLiquid();
   }
@@ -1622,52 +1666,49 @@ export class FreeSurfaceFluid {
       if(e<.25*diag[c])e=diag[c];
       pre[c]=e>0?1/Math.sqrt(e):0;
     }
-    const applyA=(x:Float64Array,out:Float64Array)=>{
-      for(let q=0;q<liquid;q++){
-        const c=list[q],m=mask[c];
-        let s=diag[c]*x[c];
-        if(m&1)s-=x[c-1];if(m&2)s-=x[c+1];
-        if(m&4)s-=x[c-sy];if(m&8)s-=x[c+sy];
-        if(m&16)s-=x[c-sz];if(m&32)s-=x[c+sz];
-        out[c]=s;
-      }
-    };
     const tmp=this.q;
-    const precondition=(rr:Float64Array,out:Float64Array)=>{
-      for(let q=0;q<liquid;q++){
-        const c=list[q],m=mask[c];
-        let t=rr[c];
-        if(m&1)t+=pre[c-1]*tmp[c-1];
-        if(m&4)t+=pre[c-sy]*tmp[c-sy];
-        if(m&16)t+=pre[c-sz]*tmp[c-sz];
-        tmp[c]=t*pre[c];
-      }
-      for(let q=liquid-1;q>=0;q--){
-        const c=list[q],m=mask[c];
-        let t=tmp[c];
-        if(m&2)t+=pre[c]*out[c+1];
-        if(m&8)t+=pre[c]*out[c+sy];
-        if(m&32)t+=pre[c]*out[c+sz];
-        out[c]=t*pre[c];
-      }
-    };
     r.set(b);
-    let rmax=0;for(let c=0;c<N;c++){const a=Math.abs(r[c]);if(a>rmax)rmax=a;}
+    let rmax=0;for(let c=0;c<N;c++){const a=r[c]<0?-r[c]:r[c];if(a>rmax)rmax=a;}
     let it=0;
     if(rmax>tol&&liquid>0){
       const Ad=this.Ad;
       // The full sweeps left zeros in the other cells of these work vectors: so do these (checkpoints hold them).
       tmp.fill(0);z.fill(0);d.fill(0);Ad.fill(0);
-      precondition(r,z);
+      for(let q=0;q<liquid;q++){
+        const c=list[q],m=mask[c];let t=r[c];
+        if(m&1)t+=pre[c-1]*tmp[c-1];if(m&4)t+=pre[c-sy]*tmp[c-sy];if(m&16)t+=pre[c-sz]*tmp[c-sz];
+        tmp[c]=t*pre[c];
+      }
+      for(let q=liquid-1;q>=0;q--){
+        const c=list[q],m=mask[c],pc=pre[c];let t=tmp[c];
+        if(m&2)t+=pc*z[c+1];if(m&8)t+=pc*z[c+sy];if(m&32)t+=pc*z[c+sz];
+        z[c]=t*pc;
+      }
       let rz=0;for(let q=0;q<liquid;q++){const c=list[q];d[c]=z[c];rz+=r[c]*z[c];}
       for(;it<this.maxIterations;it++){
-        applyA(d,Ad);
-        let dAd=0;for(let q=0;q<liquid;q++){const c=list[q];dAd+=d[c]*Ad[c];}
+        let dAd=0;
+        for(let q=0;q<liquid;q++){
+          const c=list[q],m=mask[c],dc=d[c];
+          let s=diag[c]*dc;
+          if(m&1)s-=d[c-1];if(m&2)s-=d[c+1];
+          if(m&4)s-=d[c-sy];if(m&8)s-=d[c+sy];
+          if(m&16)s-=d[c-sz];if(m&32)s-=d[c+sz];
+          Ad[c]=s;dAd+=dc*s;
+        }
         if(!(dAd>0))break;
         const alpha=rz/dAd;rmax=0;
-        for(let q=0;q<liquid;q++){const c=list[q];p[c]+=alpha*d[c];r[c]-=alpha*Ad[c];const a=Math.abs(r[c]);if(a>rmax)rmax=a;}
+        for(let q=0;q<liquid;q++){const c=list[q];p[c]+=alpha*d[c];const rc=r[c]-alpha*Ad[c];r[c]=rc;const a=rc<0?-rc:rc;if(a>rmax)rmax=a;}
         if(rmax<=tol){it++;break;}
-        precondition(r,z);
+        for(let q=0;q<liquid;q++){
+          const c=list[q],m=mask[c];let t=r[c];
+          if(m&1)t+=pre[c-1]*tmp[c-1];if(m&4)t+=pre[c-sy]*tmp[c-sy];if(m&16)t+=pre[c-sz]*tmp[c-sz];
+          tmp[c]=t*pre[c];
+        }
+        for(let q=liquid-1;q>=0;q--){
+          const c=list[q],m=mask[c],pc=pre[c];let t=tmp[c];
+          if(m&2)t+=pc*z[c+1];if(m&8)t+=pc*z[c+sy];if(m&32)t+=pc*z[c+sz];
+          z[c]=t*pc;
+        }
         let rzNew=0;for(let q=0;q<liquid;q++){const c=list[q];rzNew+=r[c]*z[c];}
         const beta=rzNew/rz;rz=rzNew;
         for(let q=0;q<liquid;q++){const c=list[q];d[c]=z[c]+beta*d[c];}
@@ -1679,17 +1720,17 @@ export class FreeSurfaceFluid {
 
   /** Project the liquid cells: A p = -h^2 (rho / dt) div u with p = 0 in empty cells, MIC(0)-preconditioned CG. Solid cells and walls are closed. */
   private project(first=true):void {
-    const nx=this.nx,ny=this.ny,nz=this.nz,N=this.cellsTotal,L=this.liquid,S=this.solid,h=this.h,rho=this.density,dt=this.dt,flat=this.flat;
-    const [u,v,w]=this.vel,b=this.b,diag=this.diag,pre=this.pre,p=first?this.p:this.p2,r=this.r,z=this.z,d=this.d,q=this.q;
-    const U=(i:number,j:number,k:number)=>i+(nx+1)*(j+ny*k),Vi=(i:number,j:number,k:number)=>i+nx*(j+(ny+1)*k),Wi=(i:number,j:number,k:number)=>i+nx*(j+ny*k);
-    const sy=nx,sz=nx*ny;
+    const nx=this.nx,ny=this.ny,nz=this.nz,N=this.cellsTotal,L=this.liquid,S=this.solid,h=this.h,invH=1/h,rho=this.density,dt=this.dt,flat=this.flat;
+    const [u,v,w]=this.vel,b=this.b,diag=this.diag,p=first?this.p:this.p2;
+    const sy=nx,sz=nx*ny,nx1=nx+1,ny1=ny+1;
     let liquid=0,dirichlet=false,vmax=0;
-    for(let id=0;id<3;id++){const x=this.vel[id];for(let f=0;f<x.length;f++){const a=Math.abs(x[f]);if(a>vmax)vmax=a;}}
+    for(let id=0;id<3;id++){const x=this.vel[id];for(let f=0,len=x.length;f<len;f++){const xf=x[f],a=xf<0?-xf:xf;if(a>vmax)vmax=a;}}
     p.fill(0);
     // Distance from each empty cell's centre to the liquid surface, from the particles: min |x - x_p| - s / 2 (s the seeding
     // spacing), so that a flat surface lies half a spacing above the top particles, where seeding put it. Only particles
-    // in cells with an empty cell among their 27 neighbours can be the nearest to one.
-    const phi=this.phi,near=this.near,X=this.positions,o=this.origin,radius=h/(2*this.perAxis);
+    // in cells with an empty cell among their 27 neighbours can be the nearest to one. Minimise squared distance first, then
+    // take one sqrt per air cell (sqrt is monotone, so the result is identical to the bit).
+    const phi=this.phi,near=this.near,X=this.positions,o=this.origin,ox0=o[0],oy0=o[1],oz0=o[2],radius=h/(2*this.perAxis);
     phi.fill(Infinity);
     // near[c] = 1 when an empty cell lies in c's 3 x 3 x 3 block (3 x 3 when flat): the empty cells dilated by one cell
     // along x, then y, then z.
@@ -1699,33 +1740,47 @@ export class FreeSurfaceFluid {
       for(let k=0,c=0;k<nz;k++)for(let j=0;j<ny;j++)for(let i=0;i<nx;i++,c++)A[c]=B[c]|(j>0?B[c-sy]:0)|(j<ny-1?B[c+sy]:0);
       if(flat)B.set(A);
       else for(let k=0,c=0;k<nz;k++)for(let j=0;j<ny;j++)for(let i=0;i<nx;i++,c++)B[c]=A[c]|(k>0?A[c-sz]:0)|(k<nz-1?A[c+sz]:0);}
-    for(let pI=0;pI<this.count;pI++){
-      const x=X[3*pI],y=X[3*pI+1],zp=X[3*pI+2];
-      const ci=Math.floor((x-o[0])/h),cj=Math.floor((y-o[1])/h),ck=flat?0:Math.floor((zp-o[2])/h);
+    for(let pI=0,count=this.count;pI<count;pI++){
+      const p3=3*pI,x=X[p3],y=X[p3+1],zp=X[p3+2];
+      const ci=Math.floor((x-ox0)/h),cj=Math.floor((y-oy0)/h),ck=flat?0:Math.floor((zp-oz0)/h);
       if(ci<0||cj<0||ck<0||ci>=nx||cj>=ny||ck>=nz||!near[ci+nx*(cj+ny*ck)])continue;
-      for(let dk=flat?0:-1;dk<=(flat?0:1);dk++)for(let dj=-1;dj<=1;dj++)for(let di=-1;di<=1;di++){
-        const i=ci+di,j=cj+dj,k=ck+dk;if(i<0||j<0||k<0||i>=nx||j>=ny||k>=nz)continue;
-        const c=i+nx*(j+ny*k);if(L[c]||S[c])continue;
-        const ex=o[0]+(i+.5)*h-x,ey=o[1]+(j+.5)*h-y,ez=flat?0:o[2]+(k+.5)*h-zp,dist=Math.sqrt(ex*ex+ey*ey+ez*ez)-radius;
-        if(dist<phi[c])phi[c]=dist;
+      const kLo=flat?0:(ck>0?ck-1:0),kHi=flat?0:(ck<nz-1?ck+1:nz-1);
+      const jLo=cj>0?cj-1:0,jHi=cj<ny-1?cj+1:ny-1;
+      const iLo=ci>0?ci-1:0,iHi=ci<nx-1?ci+1:nx-1;
+      for(let k=kLo;k<=kHi;k++){
+        const ez=flat?0:oz0+(k+.5)*h-zp,ez2=ez*ez,kOff=sz*k;
+        for(let j=jLo;j<=jHi;j++){
+          const ey=oy0+(j+.5)*h-y,ey2=ey*ey,jkOff=sy*j+kOff;
+          for(let i=iLo;i<=iHi;i++){
+            const c=i+jkOff;if(L[c]||S[c])continue;
+            const ex=ox0+(i+.5)*h-x,d2=ex*ex+ey2+ez2;
+            if(d2<phi[c])phi[c]=d2;
+          }
+        }
       }
     }
+    for(let c=0;c<N;c++)if(phi[c]<Infinity)phi[c]=Math.sqrt(phi[c])-radius;
     // theta: fraction of the way from a liquid centre to the next empty centre at which the surface lies (ghost fluid,
     // p = 0 on the surface), from that empty cell's distance assuming unit slope; at least 0.05.
-    const theta=(air:number)=>{const t=1-phi[air]/h;return t<.05?.05:t>1?1:t;};
-    // Neighbour state: 1 liquid, 0 air, -1 wall or solid.
-    const nb=(i:number,j:number,k:number):number=>{if(i<0||j<0||k<0||i>=nx||j>=ny||k>=nz)return -1;const c=i+nx*(j+ny*k);return S[c]?-1:L[c];};
-    for(let k=0,c=0;k<nz;k++)for(let j=0;j<ny;j++)for(let i=0;i<nx;i++,c++){
-      if(!L[c]){b[c]=0;diag[c]=0;continue;}
-      liquid++;
-      let dg=0;
-      for(let a=0;a<(flat?4:6);a++){
-        const ii=i+(a===0?-1:a===1?1:0),jj=j+(a===2?-1:a===3?1:0),kk=k+(a===4?-1:a===5?1:0);
-        const s=nb(ii,jj,kk);if(s===1)dg++;if(s===0){dg+=1/theta(ii+nx*(jj+ny*kk));dirichlet=true;}
+    const bScale=-h*h*rho/dt;
+    for(let k=0,c=0;k<nz;k++)for(let j=0;j<ny;j++){
+      const uRow=nx1*(j+ny*k),vRow=nx*(j+ny1*k),wRow=nx*(j+ny*k);
+      for(let i=0;i<nx;i++,c++){
+        if(!L[c]){b[c]=0;diag[c]=0;continue;}
+        liquid++;
+        let dg=0;
+        if(i>0){const m=c-1;if(!S[m]){if(L[m])dg++;else{let t=1-phi[m]/h;dg+=1/(t<.05?.05:t>1?1:t);dirichlet=true;}}}
+        if(i<nx-1){const m=c+1;if(!S[m]){if(L[m])dg++;else{let t=1-phi[m]/h;dg+=1/(t<.05?.05:t>1?1:t);dirichlet=true;}}}
+        if(j>0){const m=c-sy;if(!S[m]){if(L[m])dg++;else{let t=1-phi[m]/h;dg+=1/(t<.05?.05:t>1?1:t);dirichlet=true;}}}
+        if(j<ny-1){const m=c+sy;if(!S[m]){if(L[m])dg++;else{let t=1-phi[m]/h;dg+=1/(t<.05?.05:t>1?1:t);dirichlet=true;}}}
+        if(!flat){
+          if(k>0){const m=c-sz;if(!S[m]){if(L[m])dg++;else{let t=1-phi[m]/h;dg+=1/(t<.05?.05:t>1?1:t);dirichlet=true;}}}
+          if(k<nz-1){const m=c+sz;if(!S[m]){if(L[m])dg++;else{let t=1-phi[m]/h;dg+=1/(t<.05?.05:t>1?1:t);dirichlet=true;}}}
+        }
+        diag[c]=dg;
+        const div=(u[i+1+uRow]-u[i+uRow]+v[i+vRow+nx]-v[i+vRow]+(flat?0:w[i+wRow+sz]-w[i+wRow]))/h;
+        b[c]=bScale*div;
       }
-      diag[c]=dg;
-      const div=(u[U(i+1,j,k)]-u[U(i,j,k)]+v[Vi(i,j+1,k)]-v[Vi(i,j,k)]+(flat?0:w[Wi(i,j,k+1)]-w[Wi(i,j,k)]))/h;
-      b[c]=-h*h*rho/dt*div;
     }
     this.stats.liquidCells=liquid;
     if(!dirichlet&&liquid>0){let mean=0;for(let c=0;c<N;c++)if(L[c])mean+=b[c];mean/=liquid;for(let c=0;c<N;c++)if(L[c])b[c]-=mean;}
@@ -1734,16 +1789,45 @@ export class FreeSurfaceFluid {
     this.stats.pressureIterations=it;
     // u -= (dt / rho) grad p on faces with a liquid cell on at least one side and no wall or solid.
     const k0=dt/(rho*h);
-    // Pressure difference across a face; an empty side takes the ghost value p_l (1 - 1 / theta) that is zero on the surface.
-    const jump=(lo:number,hi:number):number=>{
-      const a=L[lo],c=L[hi];
-      if(a&&c)return p[hi]-p[lo];
-      if(a)return -p[lo]/theta(hi);
-      return p[hi]/theta(lo);
-    };
-    for(let k=0;k<nz;k++)for(let j=0;j<ny;j++)for(let i=1;i<nx;i++){const lo=i-1+nx*(j+ny*k),hi=lo+1;if((L[lo]||L[hi])&&!S[lo]&&!S[hi])u[U(i,j,k)]-=k0*jump(lo,hi);}
-    for(let k=0;k<nz;k++)for(let j=1;j<ny;j++)for(let i=0;i<nx;i++){const lo=i+nx*(j-1+ny*k),hi=lo+nx;if((L[lo]||L[hi])&&!S[lo]&&!S[hi])v[Vi(i,j,k)]-=k0*jump(lo,hi);}
-    if(!flat)for(let k=1;k<nz;k++)for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){const lo=i+nx*(j+ny*(k-1)),hi=lo+nx*ny;if((L[lo]||L[hi])&&!S[lo]&&!S[hi])w[Wi(i,j,k)]-=k0*jump(lo,hi);}
+    for(let k=0;k<nz;k++)for(let j=0;j<ny;j++){
+      const row=nx*(j+ny*k),uRow=nx1*(j+ny*k);
+      for(let i=1;i<nx;i++){
+        const lo=i-1+row,hi=lo+1;
+        if((L[lo]||L[hi])&&!S[lo]&&!S[hi]){
+          let jp:number;
+          if(L[lo]&&L[hi])jp=p[hi]-p[lo];
+          else if(L[lo]){let t=1-phi[hi]/h;jp=-p[lo]/(t<.05?.05:t>1?1:t);}
+          else{let t=1-phi[lo]/h;jp=p[hi]/(t<.05?.05:t>1?1:t);}
+          u[i+uRow]-=k0*jp;
+        }
+      }
+    }
+    for(let k=0;k<nz;k++)for(let j=1;j<ny;j++){
+      const row=nx*(j-1+ny*k),vRow=nx*(j+ny1*k);
+      for(let i=0;i<nx;i++){
+        const lo=i+row,hi=lo+sy;
+        if((L[lo]||L[hi])&&!S[lo]&&!S[hi]){
+          let jp:number;
+          if(L[lo]&&L[hi])jp=p[hi]-p[lo];
+          else if(L[lo]){let t=1-phi[hi]/h;jp=-p[lo]/(t<.05?.05:t>1?1:t);}
+          else{let t=1-phi[lo]/h;jp=p[hi]/(t<.05?.05:t>1?1:t);}
+          v[i+vRow]-=k0*jp;
+        }
+      }
+    }
+    if(!flat)for(let k=1;k<nz;k++)for(let j=0;j<ny;j++){
+      const row=nx*(j+ny*(k-1)),wRow=nx*(j+ny*k);
+      for(let i=0;i<nx;i++){
+        const lo=i+row,hi=lo+sz;
+        if((L[lo]||L[hi])&&!S[lo]&&!S[hi]){
+          let jp:number;
+          if(L[lo]&&L[hi])jp=p[hi]-p[lo];
+          else if(L[lo]){let t=1-phi[hi]/h;jp=-p[lo]/(t<.05?.05:t>1?1:t);}
+          else{let t=1-phi[lo]/h;jp=p[hi]/(t<.05?.05:t>1?1:t);}
+          w[i+wRow]-=k0*jp;
+        }
+      }
+    }
     // Pressure force on each obstacle: p h^2 on every face between one of its cells and a liquid cell, pushing into the solid.
     if(this.obstacles.length){
       if(first)for(const ob of this.obstacles)ob.force.fill(0);
@@ -1757,6 +1841,7 @@ export class FreeSurfaceFluid {
     }
     if(!first)for(let c=0;c<N;c++)this.p[c]+=p[c];
     this.stats.divergence=vmax>0?this.maxDivergence()*h/vmax:0;
+    void invH;
   }
 
   /** Largest |div u| over the liquid cells, 1/s. */
@@ -1772,42 +1857,50 @@ export class FreeSurfaceFluid {
 
   /** Grid to particles (APIC: velocity and its gradient), then move the particles, keeping them inside the tank and out of solid cells. */
   private toParticles():void {
-    const h=this.h,X=this.positions,V=this.velocities,C=this.affine,dt=this.dt,o=this.origin,comps=this.flat?2:3,flat=this.flat;
-    const inv=1/h,ox0=o[0],oy0=o[1],oz0=o[2],sx=[0,.5,.5],sy=[.5,0,.5],sz2=[.5,.5,0],tx=this.dims.map(d=>d[0]-2),ty=this.dims.map(d=>d[1]-2),tz=this.dims.map(d=>d[2]-2),NX=this.dims.map(d=>d[0]),NXY=this.dims.map(d=>d[0]*d[1]);
-    const wallSlip=this.noSlip&&this.viscosity>0;
-    const hi=[o[0]+this.nx*h,o[1]+this.ny*h,o[2]+this.nz*h],eps=1e-6*h,S=this.solid,hasSolid=this.stats.solidCells>0,nx=this.nx,ny=this.ny,nz=this.nz;
-    const solidAt=(x:number,y:number,z:number)=>{
-      let i=Math.floor((x-o[0])/h),j=Math.floor((y-o[1])/h),k=flat?0:Math.floor((z-o[2])/h);
-      i=i<0?0:i>=nx?nx-1:i;j=j<0?0:j>=ny?ny-1:j;k=k<0?0:k>=nz?nz-1:k;return S[i+nx*(j+ny*k)]===1;
-    };
+    const h=this.h,X=this.positions,V=this.velocities,C=this.affine,dt=this.dt,o=this.origin,comps=this.flat?2:3,flat=this.flat,count=this.count;
+    const inv=1/h,ox0=o[0],oy0=o[1],oz0=o[2],wallSlip=this.noSlip&&this.viscosity>0;
+    const hi0=ox0+this.nx*h,hi1=oy0+this.ny*h,hi2=oz0+this.nz*h,eps=1e-6*h,S=this.solid,hasSolid=this.stats.solidCells>0,nx=this.nx,ny=this.ny,nz=this.nz;
+    const d0=this.dims[0],d1=this.dims[1],d2=this.dims[2];
+    const [u0,u1,u2]=this.vel;
+    const lo0=ox0+eps,lo1=oy0+eps,lo2=oz0+eps,up0=hi0-eps,up1=hi1-eps,up2=hi2-eps;
     let vmax=0;
-    for(let pI=0;pI<this.count;pI++){
-      const x=X[3*pI],y=X[3*pI+1],z=X[3*pI+2];
+    for(let pI=0;pI<count;pI++){
+      const p3=3*pI,x=X[p3],y=X[p3+1],z=X[p3+2];
       for(let c=0;c<comps;c++){
-        const Nx=NX[c],u=this.vel[c],NxNy=NXY[c];
-        let b0=0,b1=0,b2=0,f0=0,f1=0,f2=0;
-        {let q=(x-ox0)*inv-sx[c],i=Math.floor(q);if(i<0)i=0;else if(i>tx[c])i=tx[c];let f=q-i;b0=i;f0=f<0?0:f>1?1:f;
-        q=(y-oy0)*inv-sy[c];i=Math.floor(q);if(i<0)i=0;else if(i>ty[c])i=ty[c];f=q-i;b1=i;f1=f<0?0:f>1?1:f;
-        if(!flat){q=(z-oz0)*inv-sz2[c];i=Math.floor(q);if(i<0)i=0;else if(i>tz[c])i=tz[c];f=q-i;b2=i;f2=f<0?0:f>1?1:f;}}
+        const dims=c===0?d0:c===1?d1:d2,Nx=dims[0],Ny=dims[1],Nz=dims[2],NxNy=Nx*Ny;
+        const u=c===0?u0:c===1?u1:u2;
+        const ox=c===0?0:.5,oy=c===1?0:.5,oz=c===2?0:.5;
+        let q=(x-ox0)*inv-ox,b0=Math.floor(q),tx=Nx-2;if(b0<0)b0=0;else if(b0>tx)b0=tx;let f0=q-b0;if(f0<0)f0=0;else if(f0>1)f0=1;
+        q=(y-oy0)*inv-oy;let b1=Math.floor(q),ty=Ny-2;if(b1<0)b1=0;else if(b1>ty)b1=ty;let f1=q-b1;if(f1<0)f1=0;else if(f1>1)f1=1;
+        const g0=1-f0,g1=1-f1;
         let vc=0,gx=0,gy=0,gz=0;
-        const zs=flat?1:2;
-        for(let dz=0;dz<zs;dz++){
-          const wz=flat?1:(dz?f2:1-f2),sz=dz?1:-1;
-          for(let dy=0;dy<2;dy++){
-            const wy=dy?f1:1-f1,row=Nx*(b1+dy)+NxNy*(b2+dz);
-            for(let dx=0;dx<2;dx++){
-              const wx=dx?f0:1-f0,value=u[b0+dx+row];
-              vc+=wx*wy*wz*value;
-              gx+=(dx?1:-1)*wy*wz*value;gy+=wx*(dy?1:-1)*wz*value;if(!flat)gz+=wx*wy*sz*value;
-            }
-          }
+        if(flat){
+          const r0=b0+Nx*b1,r1=r0+Nx;
+          const v00=u[r0],v10=u[r0+1],v01=u[r1],v11=u[r1+1];
+          vc+=g0*g1*v00;gx+=-g1*v00;gy+=-g0*v00;
+          vc+=f0*g1*v10;gx+=g1*v10;gy+=-f0*v10;
+          vc+=g0*f1*v01;gx+=-f1*v01;gy+=g0*v01;
+          vc+=f0*f1*v11;gx+=f1*v11;gy+=f0*v11;
+        }else{
+          q=(z-oz0)*inv-oz;let b2=Math.floor(q),tz=Nz-2;if(b2<0)b2=0;else if(b2>tz)b2=tz;let f2=q-b2;if(f2<0)f2=0;else if(f2>1)f2=1;
+          const g2=1-f2,r00=b0+Nx*b1+NxNy*b2,r10=r00+Nx,r01=r00+NxNy,r11=r10+NxNy;
+          const a00=u[r00],a10=u[r00+1],a01=u[r10],a11=u[r10+1];
+          const c00=u[r01],c10=u[r01+1],c01=u[r11],c11=u[r11+1];
+          vc+=g0*g1*g2*a00;gx+=-g1*g2*a00;gy+=-g0*g2*a00;gz+=-g0*g1*a00;
+          vc+=f0*g1*g2*a10;gx+=g1*g2*a10;gy+=-f0*g2*a10;gz+=-f0*g1*a10;
+          vc+=g0*f1*g2*a01;gx+=-f1*g2*a01;gy+=g0*g2*a01;gz+=-g0*f1*a01;
+          vc+=f0*f1*g2*a11;gx+=f1*g2*a11;gy+=f0*g2*a11;gz+=-f0*f1*a11;
+          vc+=g0*g1*f2*c00;gx+=-g1*f2*c00;gy+=-g0*f2*c00;gz+=g0*g1*c00;
+          vc+=f0*g1*f2*c10;gx+=g1*f2*c10;gy+=-f0*f2*c10;gz+=f0*g1*c10;
+          vc+=g0*f1*f2*c01;gx+=-f1*f2*c01;gy+=g0*f2*c01;gz+=g0*f1*c01;
+          vc+=f0*f1*f2*c11;gx+=f1*f2*c11;gy+=f0*f2*c11;gz+=f0*f1*c11;
         }
         gx/=h;gy/=h;gz/=h;
         // Viscous no-slip walls: between a wall and the first row of tangential faces, interpolate toward the ghost row
         // (-u), which puts zero tangential velocity on the wall, instead of holding the first row's value.
         if(wallSlip)for(let d=0;d<comps;d++){
           if(d===c)continue;
-          const n=this.dims[c][d],sd=((d===0?x:d===1?y:z)-o[d])/h-.5;
+          const n=dims[d],sd=((d===0?x:d===1?y:z)-(d===0?ox0:d===1?oy0:oz0))/h-.5;
           let t=0,sign=0;
           if(sd<0){t=-sd;sign=1;}else if(sd>n-1){t=sd-(n-1);sign=-1;}
           if(!sign)continue;
@@ -1815,18 +1908,41 @@ export class FreeSurfaceFluid {
           vc*=factor;
           if(d===0){gx=slope;gy*=factor;gz*=factor;}else if(d===1){gy=slope;gx*=factor;gz*=factor;}else{gz=slope;gx*=factor;gy*=factor;}
         }
-        V[3*pI+c]=vc;C[9*pI+3*c]=gx;C[9*pI+3*c+1]=gy;C[9*pI+3*c+2]=gz;
+        V[p3+c]=vc;const cOff=9*pI+3*c;C[cOff]=gx;C[cOff+1]=gy;C[cOff+2]=gz;
       }
-      for(let d=0;d<comps;d++){
-        const old=X[3*pI+d];
-        let nxp=old+dt*V[3*pI+d];
-        if(nxp<o[d]+eps){nxp=o[d]+eps;if(V[3*pI+d]<0)V[3*pI+d]=0;}
-        else if(nxp>hi[d]-eps){nxp=hi[d]-eps;if(V[3*pI+d]>0)V[3*pI+d]=0;}
-        X[3*pI+d]=nxp;
-        // Into a solid cell along this axis: stay, and lose the velocity into it.
-        if(hasSolid&&solidAt(X[3*pI],X[3*pI+1],X[3*pI+2])){X[3*pI+d]=old;V[3*pI+d]=0;}
+      let px=x,py=y,pz=z,vx=V[p3],vy=V[p3+1],vz=V[p3+2];
+      // Advance x, y, (z) sequentially, checking solid cells after each axis just as the loop over d did.
+      {
+        let nxp=px+dt*vx;
+        if(nxp<lo0){nxp=lo0;if(vx<0)vx=0;}else if(nxp>up0){nxp=up0;if(vx>0)vx=0;}
+        if(hasSolid){
+          let i=Math.floor((nxp-ox0)/h),j=Math.floor((py-oy0)/h),k=flat?0:Math.floor((pz-oz0)/h);
+          i=i<0?0:i>=nx?nx-1:i;j=j<0?0:j>=ny?ny-1:j;k=k<0?0:k>=nz?nz-1:k;
+          if(S[i+nx*(j+ny*k)]===1){nxp=px;vx=0;}
+        }
+        px=nxp;X[p3]=px;V[p3]=vx;
       }
-      const s=Math.abs(V[3*pI])+Math.abs(V[3*pI+1])+Math.abs(V[3*pI+2]);if(s>vmax)vmax=s;
+      {
+        let nyp=py+dt*vy;
+        if(nyp<lo1){nyp=lo1;if(vy<0)vy=0;}else if(nyp>up1){nyp=up1;if(vy>0)vy=0;}
+        if(hasSolid){
+          let i=Math.floor((px-ox0)/h),j=Math.floor((nyp-oy0)/h),k=flat?0:Math.floor((pz-oz0)/h);
+          i=i<0?0:i>=nx?nx-1:i;j=j<0?0:j>=ny?ny-1:j;k=k<0?0:k>=nz?nz-1:k;
+          if(S[i+nx*(j+ny*k)]===1){nyp=py;vy=0;}
+        }
+        py=nyp;X[p3+1]=py;V[p3+1]=vy;
+      }
+      if(!flat){
+        let nzp=pz+dt*vz;
+        if(nzp<lo2){nzp=lo2;if(vz<0)vz=0;}else if(nzp>up2){nzp=up2;if(vz>0)vz=0;}
+        if(hasSolid){
+          let i=Math.floor((px-ox0)/h),j=Math.floor((py-oy0)/h),k=Math.floor((nzp-oz0)/h);
+          i=i<0?0:i>=nx?nx-1:i;j=j<0?0:j>=ny?ny-1:j;k=k<0?0:k>=nz?nz-1:k;
+          if(S[i+nx*(j+ny*k)]===1){nzp=pz;vz=0;}
+        }
+        pz=nzp;X[p3+2]=pz;V[p3+2]=vz;
+      }
+      const s=(vx<0?-vx:vx)+(vy<0?-vy:vy)+(vz<0?-vz:vz);if(s>vmax)vmax=s;
     }
     const cfl=vmax*dt/h;this.stats.cfl=cfl;if(cfl>this.stats.maxCfl)this.stats.maxCfl=cfl;if(cfl>this.cflLimit)this.stats.cflExceeded++;
   }

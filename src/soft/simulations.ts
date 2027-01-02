@@ -658,8 +658,6 @@ class ClothSimulation implements SoftSimulation {
   private time = 0;
   private brokenCountValue = 0;
   private energyValue = 0;
-  private energyDirty = false;
-  private energyDt = 0;
   private hashValue = 0;
   private hashCountdown = TELEMETRY_INTERVAL_STEPS;
   private frameVersion = 1;
@@ -1357,32 +1355,22 @@ class ClothSimulation implements SoftSimulation {
     }
   }
 
-  // Kinetic energy is only read by telemetry, so step() just records dt and
-  // the O(particles) sum runs when a frame asks for it.
   private computeEnergy(dt: number): void {
-    this.energyDt = dt;
-    this.energyDirty = true;
-  }
-
-  private currentEnergy(): number {
-    if (this.energyDirty) {
-      this.energyDirty = false;
-      this.computeEnergyNow(this.energyDt);
-    }
-    return this.energyValue;
-  }
-
-  private computeEnergyNow(dt: number): void {
     let energy = 0;
     const invDt = 1 / Math.max(dt, 1e-5);
-    for (let i = 0; i < this.count; i++) {
-      const o = i * 3;
-      const vx = (this.positions[o] - this.previous[o]) * invDt;
-      const vy = (this.positions[o + 1] - this.previous[o + 1]) * invDt;
-      const vz = (this.positions[o + 2] - this.previous[o + 2]) * invDt;
+    const pos = this.positions;
+    const prev = this.previous;
+    for (let i = 0, n = this.count * 3; i < n; i += 3) {
+      const vx = (pos[i] - prev[i]) * invDt;
+      const vy = (pos[i + 1] - prev[i + 1]) * invDt;
+      const vz = (pos[i + 2] - prev[i + 2]) * invDt;
       energy += vx * vx + vy * vy + vz * vz;
     }
     this.energyValue = energy;
+  }
+
+  private currentEnergy(): number {
+    return this.energyValue;
   }
 
   kick(strength: number): void {

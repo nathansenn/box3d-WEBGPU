@@ -9,7 +9,10 @@ COPY index.html release-info.json robots.txt sitemap.xml /srv/box3d/
 COPY assets /srv/box3d/assets
 COPY studio /srv/box3d/studio
 COPY licenses /srv/box3d/licenses
-COPY lab.html /srv/box3d/lab.html
+COPY lab.html gpu-probe.html flow-demo.html /srv/box3d/
+COPY validation /srv/box3d/validation
+COPY benchmarks /srv/box3d/benchmarks
+COPY docs /srv/box3d/docs
 COPY box3d /srv/box3d/box3d
 COPY textures /srv/box3d/textures
 COPY soft-kernels-simd.wasm soft-kernels-scalar.wasm /srv/box3d/
